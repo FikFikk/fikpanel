@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"fikpanel/internal/ai"
 	"fikpanel/internal/terminal"
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/ssh"
@@ -29,14 +30,21 @@ type wsControlMsg struct {
 	Data string `json:"data,omitempty"`
 }
 
-// isSameOriginWS memverifikasi header Origin terhadap Host untuk mencegah Cross-Site WebSocket Hijacking (CSWSH)
+// isSameOriginWS memverifikasi header Origin secara ketat (wajib ada, skema & host cocok) untuk mencegah CSWSH
 func isSameOriginWS(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
-		return true
+		return false
 	}
 	u, err := url.Parse(origin)
-	if err != nil {
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if isHTTPSRequest(r) && scheme != "https" {
 		return false
 	}
 	return strings.EqualFold(u.Host, r.Host)
@@ -70,11 +78,22 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	cols := clampInt(colsRaw, 20, 500, 120)
 	rows := clampInt(rowsRaw, 5, 200, 32)
 
+	var sessionToken string
+	if c, cErr := r.Cookie("panel_session"); cErr == nil {
+		sessionToken = c.Value
+	}
+	user := GetUserFromContext(r.Context())
+	var uid *int64
+	if user != nil {
+		uid = &user.ID
+	}
+
 	conn, err := terminalWSUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
+	_ = s.store.RecordAudit(r.Context(), "user", "terminal.ws_open", fmt.Sprintf("server_id=%d", serverID), true, "Membuka sesi terminal PTY WebSocket interaktif", uid)
 
 	// Hapus batas deadline bawaan http.Server agar sesi PTY interaktif tetap hidup lama
 	_ = conn.SetReadDeadline(time.Time{})
@@ -186,6 +205,19 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 				_ = ptySess.Close()
 				return
 			case <-ticker.C:
+				// Validasi ulang sesi panel agar WebSocket otomatis terputus saat admin logout, revoke sesi, atau ganti password
+				if sessionToken != "" {
+					chkCtx, chkCancel := context.WithTimeout(s.bgCtx, 3*time.Second)
+					_, sessErr := s.store.GetSessionUser(chkCtx, sessionToken)
+					chkCancel()
+					if sessErr != nil {
+						_ = sendJSON(map[string]interface{}{"type": "error", "message": "Sesi login telah berakhir atau dicabut"})
+						signalDone()
+						_ = ptySess.Close()
+						_ = conn.Close()
+						return
+					}
+				}
 				writeMu.Lock()
 				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				err := conn.WriteMessage(websocket.PingMessage, nil)
@@ -366,6 +398,21 @@ func (s *Server) handleTerminalExecStream(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "perintah kosong"})
 		return
 	}
+
+	// Catat audit log eksekusi streaming terminal dengan redaksi rahasia
+	var auditUID *int64
+	if u := GetUserFromContext(r.Context()); u != nil {
+		auditUID = &u.ID
+	}
+	cmdSummary := ai.RedactSecrets(cmdClean)
+	if len(cmdSummary) > 160 {
+		cmdSummary = cmdSummary[:160] + "…"
+	}
+	targetLabel := "local"
+	if req.ServerID > 0 {
+		targetLabel = fmt.Sprintf("ssh:%d", req.ServerID)
+	}
+	_ = s.store.RecordAudit(r.Context(), "user", "terminal.exec_stream", targetLabel, true, cmdSummary, auditUID)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -609,6 +656,11 @@ func (s *Server) handleResetTerminalHostKey(w http.ResponseWriter, r *http.Reque
 	}
 	s.sshPool.InvalidateServer(srv.ID)
 	s.sshPool.InvalidateHost(hostPort)
+	var uid *int64
+	if u := GetUserFromContext(r.Context()); u != nil {
+		uid = &u.ID
+	}
+	_ = s.store.RecordAudit(r.Context(), "user", "terminal.hostkey_reset", hostPort, true, "Reset sidik jari TOFU host key SSH", uid)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":        true,

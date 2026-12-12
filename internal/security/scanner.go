@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -583,6 +584,10 @@ func scanWebroots(siteRoots []string) (malwareHits, exposedHits int, findings []
 				}
 				return nil
 			}
+			// Lewati symlink, FIFO, socket, dan berkas non-reguler agar pemindai tidak terblokir atau keluar webroot
+			if !info.Mode().IsRegular() {
+				return nil
+			}
 			scannedFiles++
 			if scannedFiles > 8000 {
 				return filepath.SkipAll
@@ -607,26 +612,33 @@ func scanWebroots(siteRoots []string) (malwareHits, exposedHits int, findings []
 				}
 			}
 
-			// Pemindaian heuristik webshell pada berkas PHP < 512 KB
+			// Pemindaian heuristik webshell pada berkas PHP reguler < 512 KB dengan pembacaan terbatas
 			if ext == ".php" && info.Size() < 512*1024 {
-				content, err := os.ReadFile(path)
-				if err == nil {
-					str := string(content)
-					for _, sig := range webshellSignatures {
-						if strings.Contains(str, sig) {
-							malwareHits++
-							if malwareHits <= maxFindingsPerKind {
-								findings = append(findings, ScanFinding{
-									ID:        "php_webshell_" + strconv.Itoa(malwareHits),
-									Category:  "malware",
-									Severity:  "critical",
-									Title:     "Indikasi Webshell / Backdoor PHP Terdeteksi",
-									Detail:    fmt.Sprintf("Pola '%s' ditemukan pada berkas: %s", sig, path),
-									FixHint:   "Audit isi berkas tersebut dan hapus segera jika bukan bagian dari kode sah.",
-									TargetTab: "hardening",
-								})
+				f, openErr := os.Open(path)
+				if openErr == nil {
+					var content []byte
+					if fst, serr := f.Stat(); serr == nil && fst.Mode().IsRegular() {
+						content, _ = io.ReadAll(io.LimitReader(f, 512*1024))
+					}
+					_ = f.Close()
+					if len(content) > 0 {
+						str := string(content)
+						for _, sig := range webshellSignatures {
+							if strings.Contains(str, sig) {
+								malwareHits++
+								if malwareHits <= maxFindingsPerKind {
+									findings = append(findings, ScanFinding{
+										ID:        "php_webshell_" + strconv.Itoa(malwareHits),
+										Category:  "malware",
+										Severity:  "critical",
+										Title:     "Indikasi Webshell / Backdoor PHP Terdeteksi",
+										Detail:    fmt.Sprintf("Pola '%s' ditemukan pada berkas: %s", sig, path),
+										FixHint:   "Audit isi berkas tersebut dan hapus segera jika bukan bagian dari kode sah.",
+										TargetTab: "hardening",
+									})
+								}
+								break
 							}
-							break
 						}
 					}
 				}

@@ -18,21 +18,34 @@ import (
 	"strings"
 	"time"
 
+	"fikpanel/internal/database"
 	"fikpanel/internal/store"
 )
 
-// handleListBackups mengembalikan daftar seluruh profil kebijakan pencadangan
+// redactBackupConfigForResponse menyensor s3_secret_key agar rahasia S3 tidak pernah dikirim plaintext ke browser
+func redactBackupConfigForResponse(c store.BackupConfig) store.BackupConfig {
+	if strings.TrimSpace(c.S3SecretKey) != "" {
+		c.S3SecretKey = "••••••••"
+	}
+	return c
+}
+
+// handleListBackups mengembalikan daftar seluruh profil kebijakan pencadangan (dengan rahasia S3 tersensor)
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 	configs, err := s.store.ListBackupConfigs(r.Context())
 	if err != nil {
 		http.Error(w, `{"error":"gagal mengambil konfigurasi backup"}`, http.StatusInternalServerError)
 		return
 	}
+	safe := make([]store.BackupConfig, 0, len(configs))
+	for _, cfg := range configs {
+		safe = append(safe, redactBackupConfigForResponse(cfg))
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"ok":      true,
-		"configs": configs,
+		"configs": safe,
 	})
 }
 
@@ -47,6 +60,21 @@ func (s *Server) handleCreateBackupConfig(w http.ResponseWriter, r *http.Request
 	if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.TargetName) == "" {
 		http.Error(w, `{"error":"nama backup dan target wajib diisi"}`, http.StatusBadRequest)
 		return
+	}
+	c.TargetType = strings.ToLower(strings.TrimSpace(c.TargetType))
+	if c.TargetType == "" {
+		c.TargetType = "database"
+	}
+	if c.TargetType != "database" && c.TargetType != "site" && c.TargetType != "directory" {
+		http.Error(w, `{"error":"target_type hanya boleh database, site, atau directory"}`, http.StatusBadRequest)
+		return
+	}
+	if c.TargetType == "database" {
+		dbCheck := strings.TrimPrefix(strings.TrimSpace(c.TargetName), "pg:")
+		if dbCheck != "*" && !database.IsValidIdentifier(dbCheck) {
+			http.Error(w, `{"error":"nama database target backup tidak valid"}`, http.StatusBadRequest)
+			return
+		}
 	}
 	if c.StorageType == "" {
 		c.StorageType = "local"
@@ -78,7 +106,7 @@ func (s *Server) handleCreateBackupConfig(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"ok":     true,
-		"config": c,
+		"config": redactBackupConfigForResponse(c),
 	})
 }
 
@@ -213,40 +241,52 @@ func (s *Server) handleRunBackupNow(w http.ResponseWriter, r *http.Request) {
 // executeBackupTask mengeksekusi pencadangan database/direktori, unggah S3 SigV4 jika dipilih, serta menerapkan retensi
 func (s *Server) executeBackupTask(ctx context.Context, cfg *store.BackupConfig) error {
 	dir := backupDirPath()
-	_ = os.MkdirAll(dir, 0755)
+	_ = os.MkdirAll(dir, 0o700)
+	_ = os.Chmod(dir, 0o700)
+
+	safeType := strings.ToLower(strings.TrimSpace(cfg.TargetType))
+	if safeType != "database" && safeType != "site" && safeType != "directory" {
+		return fmt.Errorf("target_type backup tidak valid: %q", cfg.TargetType)
+	}
 
 	timestamp := time.Now().Format("20060102-150405")
-	sanitizedTarget := strings.ReplaceAll(strings.TrimPrefix(cfg.TargetName, "pg:"), "/", "_")
-	sanitizedTarget = strings.ReplaceAll(sanitizedTarget, "*", "all")
+	sanitizedTarget := strings.NewReplacer("/", "_", "\\", "_", "..", "_", "*", "all", " ", "_").Replace(strings.TrimPrefix(cfg.TargetName, "pg:"))
 
 	ext := "tar.gz"
-	if cfg.TargetType == "database" {
+	if safeType == "database" {
 		ext = "sql.gz"
 	}
-	fileName := fmt.Sprintf("%s_%s_%s.%s", cfg.TargetType, sanitizedTarget, timestamp, ext)
+	fileName := filepath.Base(fmt.Sprintf("%s_%s_%s.%s", safeType, sanitizedTarget, timestamp, ext))
 	targetPath := filepath.Join(dir, fileName)
 
 	var runErr error
 	if runtime.GOOS != "linux" {
-		runErr = os.WriteFile(targetPath, []byte("FikPanel simulated archive for "+cfg.TargetName), 0644)
-	} else if cfg.TargetType == "database" {
+		runErr = os.WriteFile(targetPath, []byte("FikPanel simulated archive for "+cfg.TargetName), 0o600)
+	} else if safeType == "database" {
 		engine := "mysql"
 		targetDB := strings.TrimSpace(cfg.TargetName)
 		if strings.HasPrefix(targetDB, "pg:") {
 			engine = "postgresql"
 			targetDB = strings.TrimPrefix(targetDB, "pg:")
 		}
-		runErr = dumpSingleDatabaseToGzip(ctx, engine, targetDB, targetPath)
-	} else {
-		// Backup direktori website atau direktori kustom
-		srcDir := cfg.TargetName
-		if !strings.HasPrefix(srcDir, "/") {
-			srcDir = fmt.Sprintf("/var/www/%s", cfg.TargetName)
+		if targetDB != "*" && !database.IsValidIdentifier(targetDB) {
+			runErr = fmt.Errorf("nama database backup tidak valid")
+		} else {
+			runErr = dumpSingleDatabaseToGzip(ctx, engine, targetDB, targetPath)
 		}
-		cmd := exec.CommandContext(ctx, "tar", "-czf", targetPath, "-C", filepath.Dir(srcDir), filepath.Base(srcDir))
+	} else {
+		// Backup direktori website atau direktori kustom dengan separator `--` anti flag injection
+		srcDir := filepath.Clean(cfg.TargetName)
+		if !strings.HasPrefix(srcDir, "/") {
+			srcDir = filepath.Join("/var/www", filepath.Base(srcDir))
+		}
+		cmd := exec.CommandContext(ctx, "tar", "-czf", targetPath, "-C", filepath.Dir(srcDir), "--", filepath.Base(srcDir))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			runErr = fmt.Errorf("tar gagal: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
+	}
+	if runErr == nil {
+		_ = os.Chmod(targetPath, 0o600)
 	}
 
 	status := "success"
@@ -420,7 +460,8 @@ func uploadFileToS3(ctx context.Context, cfg *store.BackupConfig, objectKey, fil
 	req.Header.Set("Content-Type", "application/gzip")
 	signS3PutRequest(req, strings.TrimSpace(cfg.S3AccessKey), strings.TrimSpace(cfg.S3SecretKey), strings.TrimSpace(cfg.S3Region), payloadHash, time.Now())
 
-	client := &http.Client{Timeout: 8 * time.Minute}
+	// Gunakan klien anti-SSRF (blokir metadata/link-local & nonaktifkan pengalihan otomatis agar kredensial/arsip tidak bocor)
+	client := newSSRFSafeClient(8*time.Minute, false, false)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("koneksi ke S3 gagal: %w", err)

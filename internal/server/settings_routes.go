@@ -1400,7 +1400,8 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := &http.Client{Timeout: 8 * time.Second}
+	// Gunakan klien HTTP anti-SSRF yang memblokir metadata cloud (169.254.169.254/fe80::) dan redirect ke host privat
+	client := newSSRFSafeClient(8*time.Second, false, false)
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("URL webhook tidak valid: %v", err)})
@@ -1505,17 +1506,34 @@ func buildTestWebhookRequest(hook *store.SystemWebhook, ver string) (string, []b
 
 // ═══ F. Snapshot Backup SQLite & Export/Import Profil Konfigurasi Panel ═══
 
-// handleDownloadDBBackup membuat snapshot atomik SQLite via VACUUM INTO dan mengirimkannya sebagai unduhan .db
+// handleDownloadDBBackup membuat snapshot atomik SQLite via VACUUM INTO di direktori privat 0700 (wajib Vault terbuka)
 func (s *Server) handleDownloadDBBackup(w http.ResponseWriter, r *http.Request) {
-	tmpFile, err := os.CreateTemp("", "fikpanel-snapshot-*.db")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal membuat berkas sementara backup"})
+	if unlocked, _ := s.isVaultUnlocked(r); !unlocked {
+		writeJSON(w, http.StatusLocked, map[string]interface{}{
+			"ok":           false,
+			"vault_locked": true,
+			"error":        "Vault terkunci: buka Vault terlebih dahulu untuk mengunduh snapshot database panel",
+		})
 		return
 	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
-	_ = os.Remove(tmpPath) // VACUUM INTO mewajibkan berkas tujuan belum ada
-	defer os.Remove(tmpPath)
+
+	// Gunakan subdirektori sementara berizin 0700 agar berkas snapshot SQLite tidak pernah terbaca pengguna lokal lain di /tmp
+	parentDir := filepath.Dir(s.store.Path())
+	if s.store.Path() == "" || s.store.Path() == ":memory:" {
+		parentDir = ""
+	}
+	tmpDir, err := os.MkdirTemp(parentDir, ".fikpanel-snap-*")
+	if err != nil {
+		tmpDir, err = os.MkdirTemp("", "fikpanel-snap-*")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal membuat direktori sementara backup"})
+			return
+		}
+	}
+	_ = os.Chmod(tmpDir, 0o700)
+	defer os.RemoveAll(tmpDir)
+
+	tmpPath := filepath.Join(tmpDir, "snapshot.db")
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -1523,6 +1541,7 @@ func (s *Server) handleDownloadDBBackup(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	_ = os.Chmod(tmpPath, 0o600)
 
 	f, err := os.Open(tmpPath)
 	if err != nil {

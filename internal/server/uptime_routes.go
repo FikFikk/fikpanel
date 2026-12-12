@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -107,25 +106,14 @@ func runUptimeProbe(ctx context.Context, m *store.UptimeMonitor) probeOutcome {
 		return probeOutcome{Status: "up", Code: 1, LatencyMs: lat, SSLDays: -1}
 	}
 
-	// Probe HTTP / HTTPS beserta inspeksi sisa masa berlaku sertifikat TLS peer
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: false,
-		},
-		DisableKeepAlives: true,
-	}
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-	}
+	// Probe HTTP / HTTPS anti-SSRF (memblokir metadata cloud 169.254.169.254 & link-local, serta inspeksi TLS peer)
+	client := newSSRFSafeClient(timeout, false, false)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(m.Target), nil)
 	if err != nil {
 		return probeOutcome{Status: "down", LatencyMs: time.Since(start).Milliseconds(), SSLDays: -1, ErrMsg: err.Error()}
 	}
-	req.Header.Set("User-Agent", "FikPanel-UptimeMonitor/0.7.12")
+	req.Header.Set("User-Agent", "FikPanel-UptimeMonitor/0.7.13")
 
 	resp, err := client.Do(req)
 	lat := time.Since(start).Milliseconds()
@@ -279,7 +267,8 @@ func (s *Server) broadcastUptimeWebhook(m *store.UptimeMonitor, eventTag, detail
 		color = 0xF43F5E // Merah gangguan
 	}
 
-	client := &http.Client{Timeout: 8 * time.Second}
+	// Gunakan klien HTTP anti-SSRF agar webhook alert tidak dapat menyentuh endpoint metadata cloud atau layanan internal via redirect
+	client := newSSRFSafeClient(8*time.Second, false, false)
 	for _, h := range hooks {
 		// Untuk event SSL, hormati flag notify_on_ssl_expiry
 		if eventTag == "SSL EXPIRING" && !h.NotifyOnSSLExpiry {

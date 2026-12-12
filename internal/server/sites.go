@@ -531,17 +531,23 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 		projectDir = filepath.Dir(projectDir)
 	}
 
-	// Deteksi nama database & user MySQL terkait dari file .env proyek atau konvensi penamaan domain panel
+	// Deteksi nama database & user MySQL terkait dari file .env proyek (anti symlink) atau konvensi penamaan domain panel
 	dbName := ""
 	dbUser := ""
 	if projectDir != "" {
-		if envBytes, err := os.ReadFile(filepath.Join(projectDir, ".env")); err == nil {
+		if envBytes, err := readRegularFileNoSymlink(filepath.Join(projectDir, ".env"), 2*1024*1024); err == nil {
 			for _, line := range strings.Split(string(envBytes), "\n") {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "DB_DATABASE=") {
-					dbName = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "DB_DATABASE=")), `"'`)
+					cand := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "DB_DATABASE=")), `"'`)
+					if database.IsValidIdentifier(cand) {
+						dbName = cand
+					}
 				} else if strings.HasPrefix(trimmed, "DB_USERNAME=") {
-					dbUser = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "DB_USERNAME=")), `"'`)
+					cand := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "DB_USERNAME=")), `"'`)
+					if database.IsValidIdentifier(cand) {
+						dbUser = cand
+					}
 				}
 			}
 		}
@@ -567,15 +573,16 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 1. Jika Auto-Backup Sebelum Hapus dipilih, dump database MySQL dan arsipkan seluruh folder proyek ke /var/backups/fikpanel
+	// 1. Jika Auto-Backup Sebelum Hapus dipilih, dump database MySQL dan arsipkan seluruh folder proyek ke /var/backups/fikpanel (0700/0600)
 	backupFile := ""
 	if backupFirst && runtime.GOOS != "windows" {
 		backupDir := "/var/backups/fikpanel"
-		_ = os.MkdirAll(backupDir, 0o755)
+		_ = os.MkdirAll(backupDir, 0o700)
+		_ = os.Chmod(backupDir, 0o700)
 		ts := time.Now().Format("20060102-150405")
 		safeDom := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(site.Domain)
 
-		if dbName != "" {
+		if dbName != "" && database.IsValidIdentifier(dbName) {
 			sqlDumpPath := filepath.Join(backupDir, fmt.Sprintf("%s-db-%s.sql", safeDom, ts))
 			if projectDir != "" {
 				if st, err := os.Stat(projectDir); err == nil && st.IsDir() {
@@ -584,11 +591,11 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 			}
 			var dumpCmd *exec.Cmd
 			if _, err := os.Stat("/etc/mysql/debian.cnf"); err == nil {
-				dumpCmd = exec.CommandContext(r.Context(), "mysqldump", "--defaults-file=/etc/mysql/debian.cnf", "--single-transaction", "--routines", "--triggers", dbName)
+				dumpCmd = exec.CommandContext(r.Context(), "mysqldump", "--defaults-file=/etc/mysql/debian.cnf", "--single-transaction", "--routines", "--triggers", "--", dbName)
 			} else {
-				dumpCmd = exec.CommandContext(r.Context(), "mysqldump", "-u", "root", "--single-transaction", "--routines", "--triggers", dbName)
+				dumpCmd = exec.CommandContext(r.Context(), "mysqldump", "-u", "root", "--single-transaction", "--routines", "--triggers", "--", dbName)
 			}
-			if outFile, err := os.Create(sqlDumpPath); err == nil {
+			if outFile, err := os.OpenFile(sqlDumpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
 				dumpCmd.Stdout = outFile
 				_ = dumpCmd.Run()
 				_ = outFile.Close()
@@ -600,6 +607,7 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 				archivePath := filepath.Join(backupDir, fmt.Sprintf("%s-pre-delete-%s.tar.gz", safeDom, ts))
 				tarCmd := exec.CommandContext(r.Context(), "tar", "-czf", archivePath, "-C", projectDir, ".")
 				if err := tarCmd.Run(); err == nil {
+					_ = os.Chmod(archivePath, 0o600)
 					backupFile = filepath.ToSlash(archivePath)
 				}
 			}
@@ -612,16 +620,10 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Hentikan proses PM2 dan hapus unit systemd terkelola (app & queue worker) agar tidak meninggalkan daemon yatim
+	// Hentikan proses PM2 berdasarkan nama domain saja (jangan pernah evaluasi ecosystem.config.cjs sebagai root)
 	if runtime.GOOS != "windows" {
 		if site.Kind == "node" || site.Kind == "go" || site.Kind == "python" {
 			_ = exec.CommandContext(r.Context(), "pm2", "delete", site.Domain).Run()
-			if projectDir != "" {
-				ecoPath := filepath.Join(projectDir, "ecosystem.config.cjs")
-				if _, err := os.Stat(ecoPath); err == nil {
-					_ = exec.CommandContext(r.Context(), "pm2", "delete", ecoPath).Run()
-				}
-			}
 		}
 		cleanupSiteManagedUnits(r.Context(), site.Domain)
 	}

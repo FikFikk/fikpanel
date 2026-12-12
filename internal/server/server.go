@@ -62,6 +62,7 @@ type Server struct {
 	termSecrets      *terminal.SecretBox
 	sshPool          *terminal.SSHPool
 	limiter          *RateLimiter
+	mcpLimiter       *RateLimiter
 	version          string
 
 	// Cache preferensi panel di memori untuk pemeriksaan IP allowlist & durasi sesi cepat
@@ -133,7 +134,7 @@ func (s *Server) TLSEnabled() bool { return s.certs != nil }
 // Version mengembalikan versi biner server aktif
 func (s *Server) Version() string {
 	if s.version == "" {
-		return "0.7.12"
+		return "0.7.13"
 	}
 	return s.version
 }
@@ -162,6 +163,7 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 		termSecrets:      terminal.NewSecretBox(s),
 		sshPool:          terminal.NewSSHPool(s, 5*time.Minute),
 		limiter:          NewRateLimiter(),
+		mcpLimiter:       NewRateLimiter(),
 	}
 	srv.bgCtx, srv.bgCancel = context.WithCancel(context.Background())
 	srv.cronMgr.SetFailureCallback(srv.notifyCronFailure)
@@ -587,10 +589,10 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/databases/webgui/sso", s.AuthMiddleware(http.HandlerFunc(s.handleWebGuiSSO)))
 	s.mux.Handle("POST /api/databases/webgui/toggle-public", s.AuthMiddleware(http.HandlerFunc(s.handleWebGuiTogglePublic)))
 
-	// Web Client Database Terintegrasi (Bebas Port 888 & Bebas Keterikatan Domain)
-	s.mux.HandleFunc("/pma/", s.handleBuiltinWebGuiClient)
-	s.mux.HandleFunc("/phpmyadmin/", s.handleBuiltinWebGuiClient)
-	s.mux.HandleFunc("/phpMyAdmin/", s.handleBuiltinWebGuiClient)
+	// Web Client Database Terintegrasi (wajib sesi login panel via AuthMiddleware)
+	s.mux.Handle("/pma/", s.AuthMiddleware(http.HandlerFunc(s.handleBuiltinWebGuiClient)))
+	s.mux.Handle("/phpmyadmin/", s.AuthMiddleware(http.HandlerFunc(s.handleBuiltinWebGuiClient)))
+	s.mux.Handle("/phpMyAdmin/", s.AuthMiddleware(http.HandlerFunc(s.handleBuiltinWebGuiClient)))
 	s.mux.HandleFunc("GET /pma/api/tables", s.handleBuiltinWebGuiTables)
 	s.mux.HandleFunc("POST /pma/api/query", s.handleBuiltinWebGuiQuery)
 

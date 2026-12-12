@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"html"
 	"io"
@@ -33,13 +34,13 @@ var (
 	ssoSessions = make(map[string]PmaSSOSession)
 )
 
-// StorePmaSSOSession menyimpan sesi SSO sementara (berlaku 5 menit)
+// StorePmaSSOSession menyimpan sesi SSO sementara sekali pakai (berlaku 45 detik)
 func StorePmaSSOSession(token, db, username, password string) {
 	ssoMu.Lock()
 	defer ssoMu.Unlock()
 	now := time.Now()
 	for k, v := range ssoSessions {
-		if now.Sub(v.CreatedAt) > 5*time.Minute {
+		if now.Sub(v.CreatedAt) > 45*time.Second {
 			delete(ssoSessions, k)
 		}
 	}
@@ -52,7 +53,7 @@ func StorePmaSSOSession(token, db, username, password string) {
 	}
 }
 
-// GetPmaSSOSession mengambil sesi SSO selama masih dalam masa berlaku (2 menit)
+// GetPmaSSOSession mengambil sesi SSO selama masih dalam masa berlaku (45 detik)
 func GetPmaSSOSession(token string) (PmaSSOSession, bool) {
 	ssoMu.RLock()
 	defer ssoMu.RUnlock()
@@ -60,15 +61,59 @@ func GetPmaSSOSession(token string) (PmaSSOSession, bool) {
 	if !found {
 		return PmaSSOSession{}, false
 	}
-	if time.Since(s.CreatedAt) > 2*time.Minute {
+	if time.Since(s.CreatedAt) > 45*time.Second {
 		return PmaSSOSession{}, false
 	}
 	return s, true
 }
 
-// ConsumePmaSSOSession mengambil sesi SSO
+// ConsumePmaSSOSession mengambil dan langsung menghapus sesi SSO secara atomik (strictly single-use)
 func ConsumePmaSSOSession(token string) (PmaSSOSession, bool) {
-	return GetPmaSSOSession(token)
+	ssoMu.Lock()
+	defer ssoMu.Unlock()
+	s, found := ssoSessions[token]
+	if !found {
+		return PmaSSOSession{}, false
+	}
+	delete(ssoSessions, token)
+	if time.Since(s.CreatedAt) > 45*time.Second {
+		return PmaSSOSession{}, false
+	}
+	return s, true
+}
+
+// encodeSafeJSString menyerialisasi string menjadi literal JSON/JS yang kebal breakout `</script>` dan U+2028/U+2029
+func encodeSafeJSString(v string) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return `""`
+	}
+	s := string(b)
+	s = strings.ReplaceAll(s, "\u2028", `\u2028`)
+	s = strings.ReplaceAll(s, "\u2029", `\u2029`)
+	s = strings.ReplaceAll(s, "</", `<\/`)
+	return s
+}
+
+// stripPanelSessionCookie menghapus cookie sesi utama panel sebelum proxy meneruskan request ke upstream phpMyAdmin
+func stripPanelSessionCookie(cookieHeader string) string {
+	if strings.TrimSpace(cookieHeader) == "" {
+		return ""
+	}
+	parts := strings.Split(cookieHeader, ";")
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		kv := strings.SplitN(trimmed, "=", 2)
+		if strings.EqualFold(strings.TrimSpace(kv[0]), "panel_session") {
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	return strings.Join(kept, "; ")
 }
 
 // PhpMyAdminDaemon mengelola siklus hidup proses PHP built-in server untuk phpMyAdmin resmi
@@ -82,9 +127,9 @@ type PhpMyAdminDaemon struct {
 	isStarted bool
 }
 
-// Global daemon instance untuk reverse proxy phpMyAdmin resmi
+// Global daemon instance untuk reverse proxy phpMyAdmin resmi (memakai port ephemeral milik proses anak sendiri)
 var globalPmaDaemon = &PhpMyAdminDaemon{
-	port: 8885,
+	port: 0,
 }
 
 // FindPhpMyAdminLocation mencari keberadaan berkas direktori instalasi phpMyAdmin fisik
@@ -157,25 +202,60 @@ func isPortListening(port int) bool {
 	return false
 }
 
-// startServer menyalakan proses PHP built-in server di latar belakang
+// pickFreeLoopbackPort memilih port loopback acak yang benar-benar bebas agar tidak pernah membajak/dibajak port statis
+func pickFreeLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, fmt.Errorf("gagal membaca alamat port loopback bebas")
+	}
+	return addr.Port, nil
+}
+
+// isOwnDaemonAlive memeriksa apakah proses anak PHP milik FikPanel sendiri masih hidup dan merespons
+func (d *PhpMyAdminDaemon) isOwnDaemonAlive() bool {
+	if d.cmd == nil || d.cmd.Process == nil || d.port <= 0 {
+		return false
+	}
+	if d.cmd.ProcessState != nil && d.cmd.ProcessState.Exited() {
+		return false
+	}
+	return isPortListening(d.port)
+}
+
+// startServer menyalakan proses PHP built-in server terisolasi (hak akses unprivileged www-data, docRoot langsung ke fullPath)
 func (d *PhpMyAdminDaemon) startServer() error {
 	phpBin := findPhpBinary()
 
-	// Pastikan port bebas atau cari port alternatif
-	if isPortListening(d.port) {
-		// Port sudah aktif melayani
+	// Hanya percaya instance yang benar-benar dimiliki proses anak FikPanel sendiri (cegah pembajakan port oleh tenant)
+	if d.isOwnDaemonAlive() {
 		d.isStarted = true
 		return nil
 	}
 
-	// Siapkan argumen: php -S 127.0.0.1:port -t docRoot
+	port, err := pickFreeLoopbackPort()
+	if err != nil {
+		return fmt.Errorf("gagal mengalokasikan port loopback bebas untuk phpMyAdmin: %w", err)
+	}
+	d.port = port
+	d.proxy = nil
+
+	// Jalankan php -S dengan docRoot langsung pada direktori phpMyAdmin (bukan parent dir) serta turunkan hak akses ke www-data
 	cmd := exec.Command(phpBin, "-S", fmt.Sprintf("127.0.0.1:%d", d.port), "-t", d.docRoot)
+	configureUnprivilegedPHPProc(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("gagal mengeksekusi biner php (%s): %w", phpBin, err)
 	}
 
 	d.cmd = cmd
 	d.isStarted = true
+	go func(c *exec.Cmd) {
+		_ = c.Wait()
+	}(cmd)
 
 	// Tunggu port siap mendengarkan hingga 2 detik
 	ready := false
@@ -241,10 +321,10 @@ func GetPhpMyAdminProxy() (*httputil.ReverseProxy, error) {
 	globalPmaDaemon.mu.Lock()
 	defer globalPmaDaemon.mu.Unlock()
 
-	docRoot, folder, fullPath, found := FindPhpMyAdminLocation()
+	_, folder, fullPath, found := FindPhpMyAdminLocation()
 	if !found {
 		var err error
-		docRoot, folder, fullPath, err = EnsurePhpMyAdminAvailable(context.Background())
+		_, folder, fullPath, err = EnsurePhpMyAdminAvailable(context.Background())
 		if err != nil {
 			return nil, fmt.Errorf("direktori fisik paket resmi phpMyAdmin tidak ditemukan di server: %w", err)
 		}
@@ -252,11 +332,12 @@ func GetPhpMyAdminProxy() (*httputil.ReverseProxy, error) {
 
 	EnsurePhpMyAdminConfigSettings(fullPath)
 
-	globalPmaDaemon.docRoot = docRoot
+	// Gunakan fullPath sebagai docRoot agar direktori tetangga (/var/lib/fikpanel, /usr/share, /var/www/html) tidak pernah terekspos
+	globalPmaDaemon.docRoot = fullPath
 	globalPmaDaemon.folder = folder
 
-	// Pastikan server PHP built-in berjalan
-	if !isPortListening(globalPmaDaemon.port) {
+	// Pastikan server PHP built-in milik FikPanel sendiri berjalan
+	if !globalPmaDaemon.isOwnDaemonAlive() {
 		if err := globalPmaDaemon.startServer(); err != nil {
 			return nil, err
 		}
@@ -277,16 +358,26 @@ func GetPhpMyAdminProxy() (*httputil.ReverseProxy, error) {
 			originalDirector(req)
 			req.Host = targetURL.Host
 
-			// Normalisasi path agar sesuai nama subfolder phpMyAdmin fisik
+			// Hapus cookie sesi utama FikPanel agar tidak pernah diteruskan ke proses PHP upstream
+			if rawCookie := req.Header.Get("Cookie"); rawCookie != "" {
+				cleaned := stripPanelSessionCookie(rawCookie)
+				if cleaned == "" {
+					req.Header.Del("Cookie")
+				} else {
+					req.Header.Set("Cookie", cleaned)
+				}
+			}
+
+			// Normalisasi path langsung ke akar fullPath phpMyAdmin
 			lowerPath := strings.ToLower(req.URL.Path)
 			if strings.HasPrefix(lowerPath, "/pma/") {
-				req.URL.Path = "/" + globalPmaDaemon.folder + "/" + req.URL.Path[5:]
+				req.URL.Path = "/" + req.URL.Path[5:]
 			} else if lowerPath == "/pma" {
-				req.URL.Path = "/" + globalPmaDaemon.folder + "/"
+				req.URL.Path = "/"
 			} else if strings.HasPrefix(lowerPath, "/phpmyadmin/") {
-				req.URL.Path = "/" + globalPmaDaemon.folder + "/" + req.URL.Path[12:]
+				req.URL.Path = "/" + req.URL.Path[12:]
 			} else if lowerPath == "/phpmyadmin" {
-				req.URL.Path = "/" + globalPmaDaemon.folder + "/"
+				req.URL.Path = "/"
 			}
 
 			// Teruskan header proxy standar agar URL dan skema klien tetap konsisten
@@ -299,14 +390,16 @@ func GetPhpMyAdminProxy() (*httputil.ReverseProxy, error) {
 		}
 
 		proxy.ModifyResponse = func(resp *http.Response) error {
-			// Normalisasi Location redirect jika phpMyAdmin mengarahkan ke folder fisik internal
+			// Normalisasi Location redirect agar tetap berada di bawah /phpmyadmin/
 			if loc := resp.Header.Get("Location"); loc != "" {
-				if strings.Contains(loc, "/"+globalPmaDaemon.folder+"/") {
+				if strings.HasPrefix(loc, "/") && !strings.HasPrefix(strings.ToLower(loc), "/phpmyadmin/") {
+					resp.Header.Set("Location", "/phpmyadmin"+loc)
+				} else if strings.Contains(loc, "/"+globalPmaDaemon.folder+"/") {
 					resp.Header.Set("Location", strings.Replace(loc, "/"+globalPmaDaemon.folder+"/", "/phpmyadmin/", 1))
 				}
 			}
 
-			// Normalisasi path Set-Cookie agar sesi tersimpan untuk rute /phpmyadmin/ dan /pma/
+			// Normalisasi path Set-Cookie agar sesi tersimpan untuk rute /phpmyadmin/
 			cookies := resp.Header.Values("Set-Cookie")
 			if len(cookies) > 0 {
 				resp.Header.Del("Set-Cookie")
@@ -317,32 +410,27 @@ func GetPhpMyAdminProxy() (*httputil.ReverseProxy, error) {
 				}
 			}
 
-			// Injeksi auto-fill username, password, dan rute database pada formulir login phpMyAdmin
+			// Injeksi auto-fill HANYA dari sesi SSO server-side tervalidasi (dilarang keras memantulkan query parameter mentah ke HTML/JS)
 			if strings.Contains(resp.Header.Get("Content-Type"), "text/html") && resp.Request != nil {
 				bodyBytes, err := io.ReadAll(resp.Body)
 				if err == nil {
 					htmlStr := string(bodyBytes)
 					if strings.Contains(htmlStr, "login_form") || strings.Contains(htmlStr, "input_username") {
 						q := resp.Request.URL.Query()
-						ssoToken := q.Get("sso_token")
-						targetDb := q.Get("db")
-						targetUser := q.Get("pma_username")
-						if targetUser == "" {
-							targetUser = q.Get("user")
-						}
-						targetPass := ""
-						targetRoute := q.Get("route")
+						ssoToken := strings.TrimSpace(q.Get("sso_token"))
+						var targetDb, targetUser, targetPass, targetRoute string
 
 						if ssoToken != "" {
 							if sso, ok := ConsumePmaSSOSession(ssoToken); ok {
-								if targetDb == "" {
+								if sso.Database == "" || IsValidIdentifier(sso.Database) {
 									targetDb = sso.Database
 								}
-								if targetUser == "" {
+								if sso.Username == "" || IsValidIdentifier(sso.Username) {
 									targetUser = sso.Username
 								}
-								if targetPass == "" {
-									targetPass = sso.Password
+								targetPass = sso.Password
+								if targetDb != "" {
+									targetRoute = "/database/structure"
 								}
 							}
 						}
@@ -385,13 +473,13 @@ func GetPhpMyAdminProxy() (*httputil.ReverseProxy, error) {
 								htmlStr = strings.Replace(htmlStr, `<div class="card-header">`, badgeHtml, 1)
 							}
 
-							// 5. Injeksi skrip klien sinkronisasi untuk memastikan akun target aktif dan menimpa autofill peramban usang
+							// 5. Injeksi skrip klien sinkronisasi dengan encoding JSON/JS aman anti `</script>` breakout
 							syncScript := fmt.Sprintf(`<script>
 (function() {
-  var tUser = %q;
-  var tPass = %q;
-  var tDb = %q;
-  var tRoute = %q;
+  var tUser = %s;
+  var tPass = %s;
+  var tDb = %s;
+  var tRoute = %s;
   function syncPma() {
     var u = document.getElementById('input_username');
     var p = document.getElementById('input_password');
@@ -466,7 +554,7 @@ func GetPhpMyAdminProxy() (*httputil.ReverseProxy, error) {
   setTimeout(syncPma, 600);
   setTimeout(syncPma, 1000);
 })();
-</script>`, targetUser, targetPass, targetDb, targetRoute)
+</script>`, encodeSafeJSString(targetUser), encodeSafeJSString(targetPass), encodeSafeJSString(targetDb), encodeSafeJSString(targetRoute))
 
 							if strings.Contains(htmlStr, "</body>") {
 								htmlStr = strings.Replace(htmlStr, "</body>", syncScript+"\n</body>", 1)

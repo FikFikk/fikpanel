@@ -8,10 +8,32 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var (
+	reK8sIdentifier = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
+	allowedK8sKinds = map[string]bool{
+		"pod": true, "pods": true,
+		"deployment": true, "deployments": true,
+		"service": true, "services": true,
+		"configmap": true, "configmaps": true,
+		"ingress": true, "ingresses": true,
+		"job": true, "jobs": true,
+		"cronjob": true, "cronjobs": true,
+		"statefulset": true, "statefulsets": true,
+		"daemonset": true, "daemonsets": true,
+	}
+)
+
+// isValidK8sName memastikan nama resource / namespace / container mematuhi DNS label Kubernetes dan tidak diawali tanda '-'
+func isValidK8sName(s string) bool {
+	s = strings.TrimSpace(s)
+	return len(s) > 0 && len(s) <= 253 && reK8sIdentifier.MatchString(s)
+}
 
 type Client struct {
 	kubeconfig string
@@ -245,6 +267,9 @@ func (c *Client) ListNamespaces(ctx context.Context) ([]K8sNamespace, error) {
 func (c *Client) ListPods(ctx context.Context, namespace string) ([]K8sPod, error) {
 	args := []string{"get", "pods", "-o", "json"}
 	if namespace != "" && namespace != "all" {
+		if !isValidK8sName(namespace) {
+			return nil, fmt.Errorf("nama namespace tidak valid")
+		}
 		args = append(args, "-n", namespace)
 	} else {
 		args = append(args, "-A")
@@ -330,6 +355,9 @@ func parsePodsFromJSON(data []byte) ([]K8sPod, error) {
 func (c *Client) ListDeployments(ctx context.Context, namespace string) ([]K8sDeployment, error) {
 	args := []string{"get", "deployments", "-o", "json"}
 	if namespace != "" && namespace != "all" {
+		if !isValidK8sName(namespace) {
+			return nil, fmt.Errorf("nama namespace tidak valid")
+		}
 		args = append(args, "-n", namespace)
 	} else {
 		args = append(args, "-A")
@@ -397,6 +425,9 @@ func parseDeploymentsFromJSON(data []byte) ([]K8sDeployment, error) {
 func (c *Client) ListServices(ctx context.Context, namespace string) ([]K8sService, error) {
 	args := []string{"get", "services", "-o", "json"}
 	if namespace != "" && namespace != "all" {
+		if !isValidK8sName(namespace) {
+			return nil, fmt.Errorf("nama namespace tidak valid")
+		}
 		args = append(args, "-n", namespace)
 	} else {
 		args = append(args, "-A")
@@ -472,8 +503,11 @@ func (c *Client) ScaleDeployment(ctx context.Context, namespace, name string, re
 	if namespace == "" {
 		namespace = "default"
 	}
+	if !isValidK8sName(namespace) || !isValidK8sName(name) {
+		return fmt.Errorf("nama namespace atau deployment tidak valid")
+	}
 	replicaArg := fmt.Sprintf("--replicas=%d", replicas)
-	_, err := c.runKubectl(ctx, "", "scale", "deployment", name, replicaArg, "-n", namespace)
+	_, err := c.runKubectl(ctx, "", "scale", "deployment", "-n", namespace, replicaArg, "--", name)
 	return err
 }
 
@@ -485,6 +519,9 @@ func (c *Client) ApplyManifest(ctx context.Context, yamlContent, namespace strin
 
 	args := []string{"apply", "-f", "-"}
 	if namespace != "" {
+		if !isValidK8sName(namespace) {
+			return "", fmt.Errorf("nama namespace tidak valid")
+		}
 		args = append(args, "-n", namespace)
 	}
 
@@ -500,14 +537,21 @@ func (c *Client) GetPodLogs(ctx context.Context, namespace, name, container stri
 	if namespace == "" {
 		namespace = "default"
 	}
+	if !isValidK8sName(namespace) || !isValidK8sName(name) {
+		return "", fmt.Errorf("nama namespace atau pod tidak valid")
+	}
+	if container != "" && !isValidK8sName(container) {
+		return "", fmt.Errorf("nama container tidak valid")
+	}
 	if lines <= 0 || lines > 500 {
 		lines = 100
 	}
 
-	args := []string{"logs", name, "-n", namespace, "--tail=" + strconv.Itoa(lines)}
+	args := []string{"logs", "-n", namespace, "--tail=" + strconv.Itoa(lines)}
 	if container != "" {
 		args = append(args, "-c", container)
 	}
+	args = append(args, "--", name)
 
 	out, err := c.runKubectl(ctx, "", args...)
 	if err != nil {
@@ -521,6 +565,13 @@ func (c *Client) DeleteResource(ctx context.Context, kind, namespace, name strin
 	if namespace == "" {
 		namespace = "default"
 	}
-	_, err := c.runKubectl(ctx, "", "delete", kind, name, "-n", namespace)
+	cleanKind := strings.ToLower(strings.TrimSpace(kind))
+	if !allowedK8sKinds[cleanKind] {
+		return fmt.Errorf("jenis resource Kubernetes %q tidak diizinkan", kind)
+	}
+	if !isValidK8sName(namespace) || !isValidK8sName(name) {
+		return fmt.Errorf("nama namespace atau resource tidak valid")
+	}
+	_, err := c.runKubectl(ctx, "", "delete", cleanKind, "-n", namespace, "--", name)
 	return err
 }

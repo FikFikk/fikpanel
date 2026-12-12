@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -33,7 +35,19 @@ func NewSecretBox(s *store.Store) *SecretBox {
 	return &SecretBox{store: s}
 }
 
-// ensureKey memuat atau membuat kunci master 32-byte AES-256 secara otomatis pada tabel settings
+// keyFilePath menentukan lokasi berkas kunci master terpisah (0600) di luar berkas SQLite fikpanel.db
+func (b *SecretBox) keyFilePath() string {
+	if b.store == nil {
+		return ""
+	}
+	dbPath := strings.TrimSpace(b.store.Path())
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(dbPath), ".terminal.key")
+}
+
+// ensureKey memuat atau membuat kunci master 32-byte AES-256 secara aman di berkas 0600 terpisah dari SQLite
 func (b *SecretBox) ensureKey(ctx context.Context) ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -42,6 +56,21 @@ func (b *SecretBox) ensureKey(ctx context.Context) ([]byte, error) {
 		return b.key, nil
 	}
 
+	keyPath := b.keyFilePath()
+
+	// 1. Prioritas utama: baca kunci master dari berkas terpisah 0600 di luar berkas SQLite
+	if keyPath != "" {
+		if rawBytes, err := os.ReadFile(keyPath); err == nil {
+			decoded, decErr := hex.DecodeString(strings.TrimSpace(string(rawBytes)))
+			if decErr == nil && len(decoded) == 32 {
+				_ = os.Chmod(keyPath, 0o600)
+				b.key = decoded
+				return b.key, nil
+			}
+		}
+	}
+
+	// 2. Migrasi transparan: bila kunci lama masih berada di tabel SQLite settings, pindahkan ke berkas terpisah 0600 lalu hapus dari SQLite
 	rawHex, err := b.store.GetSetting(ctx, credKeySetting)
 	if err != nil {
 		return nil, fmt.Errorf("gagal membaca kunci enkripsi terminal: %w", err)
@@ -49,18 +78,33 @@ func (b *SecretBox) ensureKey(ctx context.Context) ([]byte, error) {
 	if strings.TrimSpace(rawHex) != "" {
 		decoded, decErr := hex.DecodeString(strings.TrimSpace(rawHex))
 		if decErr == nil && len(decoded) == 32 {
+			if keyPath != "" {
+				if wErr := os.WriteFile(keyPath, []byte(strings.TrimSpace(rawHex)+"\n"), 0o600); wErr == nil {
+					_ = os.Chmod(keyPath, 0o600)
+					_ = b.store.SetSetting(ctx, credKeySetting, "")
+				}
+			}
 			b.key = decoded
 			return b.key, nil
 		}
 	}
 
-	// Buat kunci master acak 256-bit baru jika belum tersedia
+	// 3. Bangkitkan kunci master acak 256-bit baru
 	newKey := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, newKey); err != nil {
 		return nil, fmt.Errorf("gagal membangkitkan kunci enkripsi acak: %w", err)
 	}
-	if err := b.store.SetSetting(ctx, credKeySetting, hex.EncodeToString(newKey)); err != nil {
-		return nil, fmt.Errorf("gagal menyimpan kunci enkripsi terminal: %w", err)
+	hexKey := hex.EncodeToString(newKey)
+	if keyPath != "" {
+		if err := os.WriteFile(keyPath, []byte(hexKey+"\n"), 0o600); err != nil {
+			return nil, fmt.Errorf("gagal menyimpan berkas kunci enkripsi terminal: %w", err)
+		}
+		_ = os.Chmod(keyPath, 0o600)
+	} else {
+		// Fallback khusus mode SQLite in-memory pada unit test
+		if err := b.store.SetSetting(ctx, credKeySetting, hexKey); err != nil {
+			return nil, fmt.Errorf("gagal menyimpan kunci enkripsi terminal: %w", err)
+		}
 	}
 	b.key = newKey
 	return b.key, nil

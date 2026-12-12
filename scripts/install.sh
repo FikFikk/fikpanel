@@ -449,6 +449,7 @@ echo -e "\n[*] Memasang FikPanel Server Control Panel..."
 INSTALL_DIR="/opt/fikpanel"
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$INSTALL_DIR/data"
+chmod 700 "$INSTALL_DIR/data"
 mkdir -p "$INSTALL_DIR/bin"
 mkdir -p "$INSTALL_DIR/scripts"
 mkdir -p "/var/www/html"
@@ -512,6 +513,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
+UMask=0077
 WorkingDirectory=${INSTALL_DIR}
 ExecStart=${INSTALL_DIR}/bin/fikpanel serve --port 1405 --db ${INSTALL_DIR}/data/fikpanel.db
 Restart=always

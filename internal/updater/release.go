@@ -251,6 +251,28 @@ func (c *Client) Download(ctx context.Context, tag, asset, dst string, maxBytes 
 	return lastErr
 }
 
+// isAllowedReleaseHost memverifikasi host redirect unduhan rilis agar hanya mengizinkan domain resmi GitHub atau baseURL mirror/uji
+func isAllowedReleaseHost(target *url.URL, baseURL string) bool {
+	if target == nil {
+		return false
+	}
+	host := strings.ToLower(target.Hostname())
+	// Izinkan host uji lokal bila BaseURL secara eksplisit dikonfigurasi ke server uji/mirror
+	if baseParsed, err := url.Parse(baseURL); err == nil && baseParsed.Host != "" {
+		if strings.EqualFold(target.Hostname(), baseParsed.Hostname()) && strings.EqualFold(target.Scheme, baseParsed.Scheme) {
+			return true
+		}
+	}
+	if !strings.EqualFold(target.Scheme, "https") {
+		return false
+	}
+	switch host {
+	case "github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "codeload.github.com":
+		return true
+	}
+	return false
+}
+
 func (c *Client) downloadOnce(ctx context.Context, attempt int, tag, asset, dst string, maxBytes int64) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.DownloadURL(tag, asset), nil)
 	if err != nil {
@@ -258,7 +280,20 @@ func (c *Client) downloadOnce(ctx context.Context, attempt int, tag, asset, dst 
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
 
-	resp, err := c.clientForAttempt(attempt).Do(req)
+	// Salin klien HTTP dan terapkan validasi redirect ketat khusus HTTPS + domain rilis resmi GitHub
+	baseClient := c.clientForAttempt(attempt)
+	dlClient := *baseClient
+	dlClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("terlalu banyak redirect unduhan rilis")
+		}
+		if !isAllowedReleaseHost(nextReq.URL, c.BaseURL) {
+			return fmt.Errorf("redirect unduhan ke host tidak diizinkan ditolak: %s", nextReq.URL.Redacted())
+		}
+		return nil
+	}
+
+	resp, err := dlClient.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("unduhan %s gagal: %w", asset, err)
 	}

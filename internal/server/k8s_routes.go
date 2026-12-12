@@ -283,8 +283,8 @@ func (s *Server) handleK8sInstallK3s(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go func() {
-		// Jalankan instalasi K3s via curl script di latar belakang
-		cmd := exec.Command("sh", "-c", "curl -sfL https://get.k3s.io | sh -s - --write-kubeconfig-mode 644")
+		// Jalankan instalasi K3s dengan izin kubeconfig 0600 (hanya root) agar kredensial cluster tidak terbaca user lokal lain
+		cmd := exec.Command("sh", "-c", "curl -sfL https://get.k3s.io | sh -s - --write-kubeconfig-mode 600")
 		_ = cmd.Run()
 	}()
 

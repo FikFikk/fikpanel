@@ -1127,68 +1127,88 @@
   }
 
   async function openWebGuiSso() {
-    let newTab: Window | null = null;
-    try {
-      newTab = window.open('about:blank', '_blank');
-      if (newTab) newTab.opener = null;
-    } catch {
-      // Abaikan jika popup dibatasi
-    }
-    try {
-      const res = await apiFetch<{ ok: boolean; url: string; installed: boolean }>('/api/databases/webgui/sso', {
-        method: 'POST',
-        body: JSON.stringify({
-          database: targetWebGuiDb,
-          username: targetWebGuiUser,
-          password: targetWebGuiPass,
-          access_mode: webGuiAccessMode,
-          target_domain: selectedWebGuiDomain,
-          custom_port: customWebGuiPort,
-        }),
-      });
-      if (!res.installed) {
-        if (newTab && !newTab.closed) newTab.close();
-        notify('Layanan phpMyAdmin belum terpasang. Pasang terlebih dahulu melalui Quick Install.', 'warning');
-        return;
-      }
-      showWebGuiModal = false;
-      if (newTab && !newTab.closed) newTab.location.href = res.url;
-      else window.open(res.url, '_blank', 'noopener,noreferrer');
-    } catch (e: any) {
-      if (newTab && !newTab.closed) newTab.close();
-      notify(e.message || 'Gagal membuat sesi SSO Web GUI', 'error');
-    }
+    ensureVaultUnlocked(
+      `Verifikasi identitas untuk membuka sesi SSO phpMyAdmin (${targetWebGuiDb || 'MySQL'}).`,
+      async () => {
+        let newTab: Window | null = null;
+        try {
+          newTab = window.open('about:blank', '_blank');
+          if (newTab) newTab.opener = null;
+        } catch {
+          // Abaikan jika popup dibatasi
+        }
+        try {
+          const res = await apiFetch<{ ok: boolean; url: string; installed: boolean }>('/api/databases/webgui/sso', {
+            method: 'POST',
+            body: JSON.stringify({
+              database: targetWebGuiDb,
+              username: targetWebGuiUser,
+              password: targetWebGuiPass,
+              access_mode: webGuiAccessMode,
+              target_domain: selectedWebGuiDomain,
+              custom_port: customWebGuiPort,
+            }),
+          });
+          if (!res.installed) {
+            if (newTab && !newTab.closed) newTab.close();
+            notify('Layanan phpMyAdmin belum terpasang. Pasang terlebih dahulu melalui Quick Install.', 'warning');
+            return;
+          }
+          showWebGuiModal = false;
+          if (newTab && !newTab.closed) newTab.location.href = res.url;
+          else window.open(res.url, '_blank', 'noopener,noreferrer');
+        } catch (e: any) {
+          if (newTab && !newTab.closed) newTab.close();
+          if (e?.status === 423) {
+            vaultUnlocked = false;
+            ensureVaultUnlocked('Vault terkunci — verifikasi ulang untuk membuka sesi SSO phpMyAdmin.', () => openWebGuiSso());
+            return;
+          }
+          notify(e.message || 'Gagal membuat sesi SSO Web GUI', 'error');
+        }
+      },
+    );
   }
 
   async function launchWebGui(db: DatabaseItem) {
-    let newTab: Window | null = null;
-    try {
-      newTab = window.open('about:blank', '_blank');
-      if (newTab) newTab.opener = null;
-    } catch {
-      // Abaikan
-    }
-    try {
-      const res = await apiFetch<{ ok: boolean; url: string; installed: boolean }>('/api/databases/webgui/sso', {
-        method: 'POST',
-        body: JSON.stringify({
-          database: db.name,
-          username: db.username || db.name,
-          password: db.password || '',
-          access_mode: 'panel',
-        }),
-      });
-      if (!res.installed) {
-        if (newTab && !newTab.closed) newTab.close();
-        notify('Layanan phpMyAdmin belum terpasang. Gunakan SQL Studio bawaan atau pasang phpMyAdmin.', 'warning');
-        return;
-      }
-      if (newTab && !newTab.closed) newTab.location.href = res.url;
-      else window.open(res.url, '_blank', 'noopener,noreferrer');
-    } catch (e: any) {
-      if (newTab && !newTab.closed) newTab.close();
-      notify(e.message || 'Gagal membuka phpMyAdmin SSO', 'error');
-    }
+    ensureVaultUnlocked(
+      `Verifikasi identitas untuk membuka phpMyAdmin SSO database "${db.name}".`,
+      async () => {
+        let newTab: Window | null = null;
+        try {
+          newTab = window.open('about:blank', '_blank');
+          if (newTab) newTab.opener = null;
+        } catch {
+          // Abaikan
+        }
+        try {
+          const res = await apiFetch<{ ok: boolean; url: string; installed: boolean }>('/api/databases/webgui/sso', {
+            method: 'POST',
+            body: JSON.stringify({
+              database: db.name,
+              username: db.username || db.name,
+              password: db.password || '',
+              access_mode: 'panel',
+            }),
+          });
+          if (!res.installed) {
+            if (newTab && !newTab.closed) newTab.close();
+            notify('Layanan phpMyAdmin belum terpasang. Gunakan SQL Studio bawaan atau pasang phpMyAdmin.', 'warning');
+            return;
+          }
+          if (newTab && !newTab.closed) newTab.location.href = res.url;
+          else window.open(res.url, '_blank', 'noopener,noreferrer');
+        } catch (e: any) {
+          if (newTab && !newTab.closed) newTab.close();
+          if (e?.status === 423) {
+            vaultUnlocked = false;
+            ensureVaultUnlocked(`Vault terkunci — verifikasi ulang untuk membuka phpMyAdmin "${db.name}".`, () => launchWebGui(db));
+            return;
+          }
+          notify(e.message || 'Gagal membuka phpMyAdmin SSO', 'error');
+        }
+      },
+    );
   }
 
   function openWebGuiPublic() {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -30,6 +31,11 @@ func (s *Server) handleDockerContainerExecWS(w http.ResponseWriter, r *http.Requ
 	rowsRaw, _ := strconv.Atoi(q.Get("rows"))
 	cols := clampInt(colsRaw, 20, 500, 120)
 	rows := clampInt(rowsRaw, 5, 200, 32)
+
+	var sessionToken string
+	if c, cErr := r.Cookie("panel_session"); cErr == nil {
+		sessionToken = c.Value
+	}
 
 	conn, err := terminalWSUpgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -93,6 +99,19 @@ func (s *Server) handleDockerContainerExecWS(w http.ResponseWriter, r *http.Requ
 				_ = ptySess.Close()
 				return
 			case <-ticker.C:
+				// Validasi ulang sesi panel agar exec container otomatis terputus bila sesi dicabut atau kedaluwarsa
+				if sessionToken != "" {
+					chkCtx, chkCancel := context.WithTimeout(s.bgCtx, 3*time.Second)
+					_, sessErr := s.store.GetSessionUser(chkCtx, sessionToken)
+					chkCancel()
+					if sessErr != nil {
+						_ = sendJSON(map[string]interface{}{"type": "error", "message": "Sesi login telah berakhir atau dicabut"})
+						signalDone()
+						_ = ptySess.Close()
+						_ = conn.Close()
+						return
+					}
+				}
 				writeMu.Lock()
 				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				err := conn.WriteMessage(websocket.PingMessage, nil)

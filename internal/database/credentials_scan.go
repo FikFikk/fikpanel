@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -330,6 +331,27 @@ func firstNonEmpty(items ...string) string {
 	return ""
 }
 
+// readRegularFileLimited membaca berkas reguler non-symlink hingga batas ukuran tertentu agar tahan terhadap serangan symlink/FIFO
+func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
+	lst, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !lst.Mode().IsRegular() || lst.Size() > maxBytes {
+		return nil, os.ErrInvalid
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
 // scanSystemdUnits membaca Environment, EnvironmentFile, dan WorkingDirectory dari /etc/systemd/system/*.service
 func scanSystemdUnits(recordCred func(DiscoveredDBCredential), addDir func(string)) {
 	files, err := filepath.Glob("/etc/systemd/system/*.service")
@@ -337,7 +359,7 @@ func scanSystemdUnits(recordCred func(DiscoveredDBCredential), addDir func(strin
 		return
 	}
 	for _, fpath := range files {
-		raw, err := os.ReadFile(fpath)
+		raw, err := readRegularFileLimited(fpath, 256*1024)
 		if err != nil {
 			continue
 		}
@@ -354,7 +376,7 @@ func scanSystemdUnits(recordCred func(DiscoveredDBCredential), addDir func(strin
 				ef := strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(line, "EnvironmentFile=")), "-")
 				ef = unquoteConfigValue(ef)
 				if ef != "" {
-					if data, err := os.ReadFile(ef); err == nil {
+					if data, err := readRegularFileLimited(ef, 512*1024); err == nil {
 						for _, c := range ParseEnvCredentials(string(data), ef) {
 							recordCred(c)
 						}
@@ -382,7 +404,7 @@ func scanPM2Dumps(recordCred func(DiscoveredDBCredential), addDir func(string)) 
 		candidates = append(candidates, matches...)
 	}
 	for _, dumpPath := range candidates {
-		raw, err := os.ReadFile(dumpPath)
+		raw, err := readRegularFileLimited(dumpPath, 512*1024)
 		if err != nil {
 			continue
 		}
@@ -455,13 +477,17 @@ func DiscoverLocalDBCredentials(extraDirs []string) map[string]DiscoveredDBCrede
 	found := make(map[string]DiscoveredDBCredential)
 
 	recordCred := func(c DiscoveredDBCredential) {
-		if strings.TrimSpace(c.DBName) == "" {
+		dbName := strings.TrimSpace(c.DBName)
+		if dbName == "" || !IsValidIdentifier(dbName) {
+			return
+		}
+		if u := strings.TrimSpace(c.Username); u != "" && !IsValidIdentifier(u) {
 			return
 		}
 		if strings.Contains(c.Password, "${") || strings.Contains(c.Password, "<") {
 			return
 		}
-		key := strings.ToLower(c.Engine) + ":" + strings.ToLower(strings.TrimSpace(c.DBName))
+		key := strings.ToLower(c.Engine) + ":" + strings.ToLower(dbName)
 		prev, exists := found[key]
 		if !exists || (prev.Password == "" && c.Password != "") {
 			found[key] = c
@@ -483,7 +509,7 @@ func DiscoverLocalDBCredentials(extraDirs []string) map[string]DiscoveredDBCrede
 
 	// 1. Cek sumber khusus Linux (phpMyAdmin, systemd, PM2 dump, Docker running containers)
 	if runtime.GOOS == "linux" {
-		if raw, err := os.ReadFile("/etc/phpmyadmin/config-db.php"); err == nil {
+		if raw, err := readRegularFileLimited("/etc/phpmyadmin/config-db.php", 256*1024); err == nil {
 			if cred, ok := ParsePhpMyAdminConfigDB(string(raw), "/etc/phpmyadmin/config-db.php"); ok {
 				recordCred(cred)
 			}
@@ -532,29 +558,23 @@ func DiscoverLocalDBCredentials(extraDirs []string) map[string]DiscoveredDBCrede
 	scanConfigFilesInDir := func(dir string) {
 		for _, envName := range envFiles {
 			p := filepath.Join(dir, envName)
-			if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() <= 512*1024 {
-				if raw, err := os.ReadFile(p); err == nil {
-					for _, c := range ParseEnvCredentials(string(raw), p) {
-						recordCred(c)
-					}
-				}
-			}
-		}
-		wpPath := filepath.Join(dir, "wp-config.php")
-		if fi, err := os.Stat(wpPath); err == nil && !fi.IsDir() && fi.Size() <= 512*1024 {
-			if raw, err := os.ReadFile(wpPath); err == nil {
-				if c, ok := ParseWPConfigCredentials(string(raw), wpPath); ok {
+			if raw, err := readRegularFileLimited(p, 512*1024); err == nil {
+				for _, c := range ParseEnvCredentials(string(raw), p) {
 					recordCred(c)
 				}
 			}
 		}
+		wpPath := filepath.Join(dir, "wp-config.php")
+		if raw, err := readRegularFileLimited(wpPath, 512*1024); err == nil {
+			if c, ok := ParseWPConfigCredentials(string(raw), wpPath); ok {
+				recordCred(c)
+			}
+		}
 		for _, sName := range structFiles {
 			p := filepath.Join(dir, sName)
-			if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() <= 512*1024 {
-				if raw, err := os.ReadFile(p); err == nil {
-					for _, c := range ParseStructuredConfigCredentials(string(raw), p) {
-						recordCred(c)
-					}
+			if raw, err := readRegularFileLimited(p, 512*1024); err == nil {
+				for _, c := range ParseStructuredConfigCredentials(string(raw), p) {
+					recordCred(c)
 				}
 			}
 		}

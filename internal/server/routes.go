@@ -134,7 +134,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(sessionDur.Seconds()),
 	})
@@ -154,6 +154,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	user := GetUserFromContext(r.Context())
 	if cookie, err := r.Cookie("panel_session"); err == nil && cookie.Value != "" {
+		// Muat identitas pengguna terlebih dahulu agar logout selalu tercatat di audit_log
+		if user == nil {
+			if u, uErr := s.store.GetSessionUser(r.Context(), cookie.Value); uErr == nil {
+				user = u
+			}
+		}
 		_ = s.store.DeleteSession(r.Context(), cookie.Value)
 	}
 
@@ -166,7 +172,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})

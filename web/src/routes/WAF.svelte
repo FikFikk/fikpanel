@@ -1108,13 +1108,27 @@
         });
         const marker = L.marker([ev.latitude, ev.longitude], { icon: threatIcon }).addTo(layersGroup);
 
-        marker.bindTooltip(`
-          <div class="map-tooltip-content">
-            <span class="flag-code">${ev.country_code}</span> <strong>${ev.country}</strong> · ${ev.city || 'Detected'}<br/>
-            <span class="mono">${ev.client_ip}</span> · <span class="badge-tag-xs">${ev.attack_type}</span><br/>
-            <span class="mono text-2xs text-subtle">${ev.method || 'GET'} ${ev.url_path}</span>
-          </div>
-        `, { direction: 'top', className: 'dark-map-tooltip' });
+        // Bangun DOM tooltip aman berbasis textContent untuk mencegah Stored XSS dari url_path/country/client_ip
+        const tipEl = document.createElement('div');
+        tipEl.className = 'map-tooltip-content';
+        const flagSpan = document.createElement('span');
+        flagSpan.className = 'flag-code';
+        flagSpan.textContent = ev.country_code || '';
+        const countryStrong = document.createElement('strong');
+        countryStrong.textContent = ev.country || '';
+        tipEl.append(flagSpan, ' ', countryStrong, ` · ${ev.city || 'Detected'}`, document.createElement('br'));
+        const ipSpan = document.createElement('span');
+        ipSpan.className = 'mono';
+        ipSpan.textContent = ev.client_ip || '';
+        const atkSpan = document.createElement('span');
+        atkSpan.className = 'badge-tag-xs';
+        atkSpan.textContent = ev.attack_type || '';
+        tipEl.append(ipSpan, ' · ', atkSpan, document.createElement('br'));
+        const pathSpan = document.createElement('span');
+        pathSpan.className = 'mono text-2xs text-subtle';
+        pathSpan.textContent = `${ev.method || 'GET'} ${ev.url_path || ''}`;
+        tipEl.append(pathSpan);
+        marker.bindTooltip(tipEl, { direction: 'top', className: 'dark-map-tooltip' });
 
         marker.on('click', () => {
           selectedEvent = ev;
@@ -1200,8 +1214,10 @@
         iconSize: [36, 36],
         iconAnchor: [18, 18],
       });
+      const hostTipEl = document.createElement('span');
+      hostTipEl.textContent = `${hostServerLocation.name} (IP ${hostServerLocation.ip})`;
       L.marker([hostServerLocation.lat, hostServerLocation.lng], { icon: serverIcon, zIndexOffset: 2000 })
-        .bindTooltip(`${hostServerLocation.name} (IP ${hostServerLocation.ip})`, { direction: 'top', className: 'dark-map-tooltip' })
+        .bindTooltip(hostTipEl, { direction: 'top', className: 'dark-map-tooltip' })
         .addTo(layersGroup);
 
       // Render tiap serangan terfilter
@@ -1223,12 +1239,23 @@
 
         const marker = L.marker([ev.latitude, ev.longitude], { icon: threatIcon }).addTo(layersGroup);
 
-        marker.bindTooltip(`
-          <div class="map-tooltip-content">
-            <span class="flag-code">${ev.country_code}</span> <strong>${ev.country}</strong> · ${ev.city || 'Kota Terdeteksi'}<br/>
-            <span class="mono">${ev.client_ip}</span> · <span class="badge-tag-xs">${ev.attack_type}</span>
-          </div>
-        `, { direction: 'top', className: 'dark-map-tooltip' });
+        // Bangun DOM tooltip aman berbasis textContent untuk mencegah Stored XSS
+        const tipEl = document.createElement('div');
+        tipEl.className = 'map-tooltip-content';
+        const flagSpan = document.createElement('span');
+        flagSpan.className = 'flag-code';
+        flagSpan.textContent = ev.country_code || '';
+        const countryStrong = document.createElement('strong');
+        countryStrong.textContent = ev.country || '';
+        tipEl.append(flagSpan, ' ', countryStrong, ` · ${ev.city || 'Kota Terdeteksi'}`, document.createElement('br'));
+        const ipSpan = document.createElement('span');
+        ipSpan.className = 'mono';
+        ipSpan.textContent = ev.client_ip || '';
+        const atkSpan = document.createElement('span');
+        atkSpan.className = 'badge-tag-xs';
+        atkSpan.textContent = ev.attack_type || '';
+        tipEl.append(ipSpan, ' · ', atkSpan);
+        marker.bindTooltip(tipEl, { direction: 'top', className: 'dark-map-tooltip' });
 
         marker.on('click', () => {
           selectedEvent = ev;

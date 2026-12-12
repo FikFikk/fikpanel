@@ -233,6 +233,12 @@
     overview = null;
     services = [];
     history = [];
+    // Bersihkan riwayat perintah terminal di penyimpanan lokal saat sesi berakhir/logout
+    try {
+      localStorage.removeItem('fikpanel_terminal_history_v1');
+    } catch {
+      // Abaikan apabila storage tidak tersedia
+    }
     notify(message, type);
   }
 

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"fikpanel/internal/database"
 	"fikpanel/internal/sites"
 	"fikpanel/internal/store"
 )
@@ -445,43 +446,48 @@ func (s *Server) handleBackupSite(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	backupDir := primarySiteBackupDir()
-	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Gagal membuat direktori backup: " + err.Error()})
 		return
 	}
+	_ = os.Chmod(backupDir, 0o700)
 
 	ts := time.Now().Format("20060102-150405")
 	safeDom := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Replace(site.Domain)
 	fileName := fmt.Sprintf("%s-%s.tar.gz", safeDom, ts)
 	dstPath := filepath.Join(backupDir, fileName)
 
-	// Deteksi & dump database MySQL opsional bila file .env mencantumkan DB_DATABASE pada host Linux
+	// Deteksi & dump database MySQL opsional bila file .env reguler mencantumkan DB_DATABASE valid pada host Linux
 	dbIncluded := false
 	var tmpSQLDir, tmpSQLName string
 	if runtime.GOOS == "linux" {
 		dbName := ""
-		if envBytes, err := os.ReadFile(filepath.Join(projectDir, ".env")); err == nil {
+		if envBytes, err := readRegularFileNoSymlink(filepath.Join(projectDir, ".env"), 2*1024*1024); err == nil {
 			for _, line := range strings.Split(string(envBytes), "\n") {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "DB_DATABASE=") {
-					dbName = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "DB_DATABASE=")), `"'`)
+					cand := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "DB_DATABASE=")), `"'`)
+					if database.IsValidIdentifier(cand) {
+						dbName = cand
+					}
 					break
 				}
 			}
 		}
 		if dbName != "" {
-			if dir, err := os.MkdirTemp("", "fikpanel-sqldump-*"); err == nil {
+			if dir, err := os.MkdirTemp(backupDir, ".sqldump-*"); err == nil {
+				_ = os.Chmod(dir, 0o700)
 				tmpSQLDir = dir
 				defer os.RemoveAll(tmpSQLDir)
 				tmpSQLName = fmt.Sprintf("database-%s.sql", dbName)
 				sqlOutPath := filepath.Join(tmpSQLDir, tmpSQLName)
 				var dumpCmd *exec.Cmd
 				if _, err := os.Stat("/etc/mysql/debian.cnf"); err == nil {
-					dumpCmd = exec.CommandContext(bCtx, "mysqldump", "--defaults-file=/etc/mysql/debian.cnf", "--single-transaction", "--routines", "--triggers", dbName)
+					dumpCmd = exec.CommandContext(bCtx, "mysqldump", "--defaults-file=/etc/mysql/debian.cnf", "--single-transaction", "--routines", "--triggers", "--", dbName)
 				} else {
-					dumpCmd = exec.CommandContext(bCtx, "mysqldump", "-u", "root", "--single-transaction", "--routines", "--triggers", dbName)
+					dumpCmd = exec.CommandContext(bCtx, "mysqldump", "-u", "root", "--single-transaction", "--routines", "--triggers", "--", dbName)
 				}
-				if outF, err := os.Create(sqlOutPath); err == nil {
+				if outF, err := os.OpenFile(sqlOutPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
 					dumpCmd.Stdout = outF
 					if dumpErr := dumpCmd.Run(); dumpErr == nil {
 						if fi, statErr := outF.Stat(); statErr == nil && fi.Size() > 0 {
@@ -521,6 +527,7 @@ func (s *Server) handleBackupSite(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Gagal membuat cadangan situs: " + archiveErr.Error()})
 		return
 	}
+	_ = os.Chmod(dstPath, 0o600)
 
 	var sizeBytes int64
 	if fi, err := os.Stat(dstPath); err == nil {

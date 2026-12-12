@@ -760,8 +760,18 @@ func (m *Manager) ListRules(ctx context.Context, ruleType string) ([]WAFRule, er
 	return list, nil
 }
 
-// AddRule menambahkan aturan WAF baru (IP whitelist/blacklist, UA, atau URL)
+// AddRule menambahkan aturan WAF baru (IP whitelist/blacklist, UA, atau URL) dengan validasi ketat IP/CIDR
 func (m *Manager) AddRule(ctx context.Context, rule WAFRule) (int64, error) {
+	startIP := strings.TrimSpace(rule.StartIP)
+	endIP := strings.TrimSpace(rule.EndIP)
+	if rule.RuleType == "ip_whitelist" || rule.RuleType == "ip_blacklist" {
+		if !isValidIPOrCIDR(startIP) {
+			return 0, fmt.Errorf("alamat IP atau CIDR awal %q tidak valid", startIP)
+		}
+		if endIP != "" && !isValidIPOrCIDR(endIP) {
+			return 0, fmt.Errorf("alamat IP atau CIDR akhir %q tidak valid", endIP)
+		}
+	}
 	m.mu.Lock()
 	if rule.IPVersion == "" {
 		rule.IPVersion = "IPv4"
@@ -769,7 +779,7 @@ func (m *Manager) AddRule(ctx context.Context, rule WAFRule) (int64, error) {
 	res, err := m.store.DB().ExecContext(ctx, `
 		INSERT INTO waf_rules (rule_type, ip_version, start_ip, end_ip, pattern, remarks, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, rule.RuleType, rule.IPVersion, strings.TrimSpace(rule.StartIP), strings.TrimSpace(rule.EndIP), strings.TrimSpace(rule.Pattern), strings.TrimSpace(rule.Remarks), time.Now().Unix())
+	`, rule.RuleType, rule.IPVersion, startIP, endIP, strings.TrimSpace(rule.Pattern), strings.TrimSpace(rule.Remarks), time.Now().Unix())
 	m.mu.Unlock()
 	if err != nil {
 		return 0, err

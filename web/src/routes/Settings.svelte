@@ -18,6 +18,7 @@
   import { dateLocale, i18nState, setLocale, t, type Locale } from '../lib/stores/i18n.svelte';
   import type { AuditLog, DNSProviderMeta, OverviewData, SystemWebhook } from '../lib/types';
   import Modal from '../lib/components/ui/Modal.svelte';
+  import VaultUnlockModal from '../lib/components/ui/VaultUnlockModal.svelte';
   import {
     getWebAuthnEnvironment,
     registerPasskeyFlow,
@@ -1117,7 +1118,9 @@
     }
   }
 
-  // ── Aksi Tab F: Snapshot DB & Export/Import Profil JSON ──
+  // ── Aksi Tab F: Snapshot DB (dilindungi step-up Vault) & Export/Import Profil JSON ──
+  let showDbVaultModal = $state(false);
+
   function triggerDownload(url: string) {
     const a = document.createElement('a');
     a.href = url;
@@ -1125,6 +1128,19 @@
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+  }
+
+  async function handleDownloadDBSnapshot() {
+    try {
+      const st = await apiFetch<{ unlocked: boolean; expires_at: number }>('/api/auth/vault/status');
+      if (st?.unlocked) {
+        triggerDownload('/api/settings/backup/db');
+        return;
+      }
+    } catch {
+      // Lanjutkan ke modal verifikasi Vault bila pengecekan status gagal
+    }
+    showDbVaultModal = true;
   }
 
   async function handleImportFileSelected(e: Event) {
@@ -2066,7 +2082,7 @@
                 </div>
                 <div class="info-row">
                   <span class="info-label">{t('settings.system.panel_version')}</span>
-                  <span class="badge badge--info mono">v{sysInfo?.version || overview?.system?.version || '0.7.12'}</span>
+                  <span class="badge badge--info mono">v{sysInfo?.version || overview?.system?.version || '0.7.13'}</span>
                 </div>
               </div>
             </div>
@@ -2694,7 +2710,7 @@
                 </div>
               </div>
               <div class="card-foot-actions">
-                <button type="button" class="btn btn--primary" onclick={() => triggerDownload('/api/settings/backup/db')}>
+                <button type="button" class="btn btn--primary" onclick={handleDownloadDBSnapshot}>
                   <i class="ri-download-2-line" aria-hidden="true"></i> {t('settings.backup.db_download')}
                 </button>
               </div>
@@ -2826,4 +2842,17 @@
       </button>
     {/snippet}
   </Modal>
+
+  <VaultUnlockModal
+    open={showDbVaultModal}
+    reason="Verifikasi identitas Anda untuk mengunduh snapshot database utama FikPanel."
+    hasPasskeys={passkeys.length > 0}
+    onUnlocked={() => {
+      showDbVaultModal = false;
+      triggerDownload('/api/settings/backup/db');
+    }}
+    onClose={() => {
+      showDbVaultModal = false;
+    }}
+  />
 </div>

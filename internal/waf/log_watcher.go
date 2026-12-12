@@ -94,9 +94,9 @@ type LogWatcher struct {
 	cachedAggSig      string
 }
 
-// Format log Nginx kombinasi standar (mendukung request HTTP normal maupun payload biner mentah tanpa spasi):
+// Format log Nginx kombinasi standar (mendukung $remote_user dengan spasi serta payload biner mentah):
 // $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
-var reNginxLog = regexp.MustCompile(`^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})\s+(\d+)\s+"([^"]*)"\s+"([^"]*)"`)
+var reNginxLog = regexp.MustCompile(`^(\S+)\s+\S+\s+(.+?)\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})\s+(\d+)\s+"([^"]*)"\s+"([^"]*)"`)
 
 // NewLogWatcher membuat instance watcher log akses Nginx
 func NewLogWatcher(db *sql.DB, logDir string) *LogWatcher {
@@ -195,13 +195,9 @@ func extractSiteNameFromLogFile(name string) (string, bool) {
 	return "", false
 }
 
-// collectLogDirectories mengembalikan seluruh direktori log Nginx utama dan direktori log situs terpadu /www/sites/*/logs
+// collectLogDirectories hanya mengembalikan direktori log Nginx milik root (tidak memindai folder yang dapat ditulis tenant)
 func (w *LogWatcher) collectLogDirectories() []string {
-	dirs := []string{w.logDir}
-	if matches, err := filepath.Glob("/www/sites/*/logs"); err == nil {
-		dirs = append(dirs, matches...)
-	}
-	return dirs
+	return []string{w.logDir}
 }
 
 // scanAllLogs memeriksa seluruh file *.access.log (serta *.access.log.1 saat inisialisasi) di folder log Nginx & situs
@@ -243,10 +239,15 @@ func (w *LogWatcher) scanAllLogs(ctx context.Context, isInitial bool) {
 	}
 }
 
-// processLogFile membaca baris-baris baru dari berkas log dan mencatat telemetri akses serta insiden serangan
+// processLogFile membaca baris-baris baru dari berkas log reguler (anti symlink/FIFO) dan membatasi panjang baris & total bacaan
 func (w *LogWatcher) processLogFile(ctx context.Context, filePath, siteName string, isInitial bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	lst, err := os.Lstat(filePath)
+	if err != nil || !lst.Mode().IsRegular() {
+		return
+	}
 
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -255,7 +256,7 @@ func (w *LogWatcher) processLogFile(ctx context.Context, filePath, siteName stri
 	defer f.Close()
 
 	fi, err := f.Stat()
-	if err != nil {
+	if err != nil || !fi.Mode().IsRegular() {
 		return
 	}
 
@@ -285,36 +286,65 @@ func (w *LogWatcher) processLogFile(ctx context.Context, filePath, siteName stri
 		return
 	}
 
-	reader := bufio.NewReader(f)
+	// Batasi pembacaan maks 4 MB per siklus polling dan maks 64 KB per baris agar tahan DoS memori
+	const maxPollReadBytes int64 = 4 * 1024 * 1024
+	const maxLineLen = 64 * 1024
+	lr := io.LimitReader(f, maxPollReadBytes)
+	reader := bufio.NewReaderSize(lr, maxLineLen)
 	var bytesRead int64
 
 	// Jika kita mulai dari tengah berkas karena tail cut, lewati baris parsial pertama
 	if lastOffset > 0 && isInitial {
-		line, err := reader.ReadBytes('\n')
+		line, isPrefix, err := reader.ReadLine()
 		bytesRead += int64(len(line))
+		for isPrefix && err == nil {
+			var chunk []byte
+			chunk, isPrefix, err = reader.ReadLine()
+			bytesRead += int64(len(chunk))
+		}
 		if err != nil {
 			w.fileOffsets[filePath] = currSize
 			return
 		}
+		bytesRead++ // newline
 	}
 
 	now := time.Now().Unix()
 
 	for {
-		line, err := reader.ReadString('\n')
+		line, isPrefix, err := reader.ReadLine()
 		if len(line) > 0 {
 			bytesRead += int64(len(line))
-			lineStr := strings.TrimSpace(line)
-			if lineStr != "" {
-				w.parseAndRecordLine(ctx, lineStr, siteName, now)
+			if !isPrefix {
+				bytesRead++
+				lineStr := strings.TrimSpace(string(line))
+				if lineStr != "" {
+					w.parseAndRecordLine(ctx, lineStr, siteName, now)
+				}
+			} else {
+				// Buang sisa baris super panjang > 64 KB agar memori tetap terjaga
+				for isPrefix && err == nil {
+					var extra []byte
+					extra, isPrefix, err = reader.ReadLine()
+					bytesRead += int64(len(extra))
+				}
+				if err == nil {
+					bytesRead++
+				}
 			}
+		} else if err == nil {
+			bytesRead++
 		}
 		if err != nil {
 			break
 		}
 	}
 
-	w.fileOffsets[filePath] = lastOffset + bytesRead
+	newOffset := lastOffset + bytesRead
+	if newOffset > currSize {
+		newOffset = currSize
+	}
+	w.fileOffsets[filePath] = newOffset
 }
 
 // parseNginxRequestString memecah string "$request" Nginx menjadi method, path, dan protocol
@@ -688,17 +718,23 @@ func (w *LogWatcher) ComputeLogAggregates() *LogAggregates {
 		}
 	}
 
+	const maxAggReadBytes int64 = 32 * 1024 * 1024
 	for _, tgt := range targets {
+		lst, lerr := os.Lstat(tgt.path)
+		if lerr != nil || !lst.Mode().IsRegular() {
+			continue
+		}
 		if !tgt.isGzip {
 			if f, err := os.Open(tgt.path); err == nil {
-				processReader(f, tgt.siteName, true)
+				processReader(io.LimitReader(f, maxAggReadBytes), tgt.siteName, true)
 				_ = f.Close()
 			}
 			continue
 		}
 		if f, err := os.Open(tgt.path); err == nil {
 			if gr, err := gzip.NewReader(f); err == nil {
-				processReader(gr, tgt.siteName, false)
+				// Batasi dekompresi gzip maksimal 32 MB per berkas untuk mencegah gzip bomb DoS
+				processReader(io.LimitReader(gr, maxAggReadBytes), tgt.siteName, false)
 				_ = gr.Close()
 			}
 			_ = f.Close()

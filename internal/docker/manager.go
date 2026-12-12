@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -56,8 +57,8 @@ func GetManager() *Manager {
 			cfgPath = filepath.Join(cwd, "storage", "docker", "daemon.json")
 		}
 
-		_ = os.MkdirAll(baseDir, 0755)
-		_ = os.MkdirAll(filepath.Dir(cfgPath), 0755)
+		_ = os.MkdirAll(baseDir, 0o700)
+		_ = os.MkdirAll(filepath.Dir(cfgPath), 0o755)
 
 		defaultManager = &Manager{
 			oneClickDir: baseDir,
@@ -556,7 +557,7 @@ func (m *Manager) SaveDaemonConfig(cfg DockerDaemonConfig) error {
 
 	if strings.TrimSpace(cfg.OneClickDir) != "" {
 		m.oneClickDir = strings.TrimSpace(cfg.OneClickDir)
-		_ = os.MkdirAll(m.oneClickDir, 0755)
+		_ = os.MkdirAll(m.oneClickDir, 0o700)
 	}
 
 	var output []byte
@@ -1758,7 +1759,12 @@ func (m *Manager) ListComposeProjects(ctx context.Context) ([]DockerComposeProje
 					}
 				}
 				status, total, running := ParseComposeStatusSummary(d.Status)
-				managed := strings.HasPrefix(filepath.Clean(cfgPath), filepath.Clean(baseDir))
+				managed := false
+				if cfgPath != "" {
+					if rel, relErr := filepath.Rel(filepath.Clean(baseDir), filepath.Clean(cfgPath)); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						managed = true
+					}
+				}
 				projectsByName[name] = DockerComposeProject{
 					Name:            name,
 					Status:          status,
@@ -1849,12 +1855,12 @@ func (m *Manager) ComposeUp(ctx context.Context, projectName, yamlContent string
 	m.mu.RUnlock()
 
 	projDir := filepath.Join(baseDir, name)
-	if err := os.MkdirAll(projDir, 0755); err != nil {
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
 		return fmt.Errorf("gagal membuat direktori proyek Compose: %w", err)
 	}
 
 	ymlPath := filepath.Join(projDir, "docker-compose.yml")
-	if err := os.WriteFile(ymlPath, []byte(yamlContent), 0644); err != nil {
+	if err := os.WriteFile(ymlPath, []byte(yamlContent), 0o600); err != nil {
 		return fmt.Errorf("gagal menulis docker-compose.yml: %w", err)
 	}
 
@@ -1871,6 +1877,50 @@ func (m *Manager) ComposeDown(ctx context.Context, projectName string) error {
 		Name:   projectName,
 		Action: "down",
 	})
+}
+
+var reValidRegistryHost = regexp.MustCompile(`^(https?://)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]{1,5})?(/[a-zA-Z0-9._/-]*)?$`)
+
+// validateComposeConfigPath memvalidasi config_path agar hanya menunjuk berkas YAML reguler di oneClickDir atau proyek yang ditemukan Docker Compose
+func (m *Manager) validateComposeConfigPath(ctx context.Context, name, rawPath string) (string, error) {
+	cfgPath := strings.TrimSpace(rawPath)
+	if cfgPath == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(cfgPath, "-") || strings.ContainsAny(cfgPath, "\x00\r\n") {
+		return "", fmt.Errorf("path konfigurasi Compose tidak valid")
+	}
+	cleanCfg := filepath.Clean(cfgPath)
+	lst, err := os.Lstat(cleanCfg)
+	if err != nil || !lst.Mode().IsRegular() {
+		return "", fmt.Errorf("berkas Compose tidak ditemukan atau bukan berkas reguler")
+	}
+
+	m.mu.RLock()
+	baseDir := m.oneClickDir
+	m.mu.RUnlock()
+
+	realBase, errBase := filepath.EvalSymlinks(filepath.Clean(baseDir))
+	if errBase != nil {
+		realBase = filepath.Clean(baseDir)
+	}
+	realCfg, errCfg := filepath.EvalSymlinks(cleanCfg)
+	if errCfg == nil {
+		if rel, relErr := filepath.Rel(realBase, realCfg); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return realCfg, nil
+		}
+	}
+
+	// Izinkan pula berkas konfigurasi proyek eksternal yang benar-benar terdaftar di `docker compose ls` untuk nama proyek ini
+	projects, listErr := m.ListComposeProjects(ctx)
+	if listErr == nil {
+		for _, p := range projects {
+			if p.Name == name && p.ConfigPath != "" && filepath.Clean(p.ConfigPath) == cleanCfg {
+				return cleanCfg, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("path konfigurasi Compose di luar proyek terkelola atau tidak cocok dengan proyek %q", name)
 }
 
 // ComposeAction mengeksekusi aksi siklus hidup stack Docker Compose (up, down, restart, stop, start, pull)
@@ -1890,6 +1940,13 @@ func (m *Manager) ComposeAction(ctx context.Context, req ComposeActionRequest) e
 		if _, err := os.Stat(candidate); err == nil {
 			cfgPath = candidate
 		}
+	}
+	if cfgPath != "" {
+		validated, valErr := m.validateComposeConfigPath(ctx, name, cfgPath)
+		if valErr != nil {
+			return valErr
+		}
+		cfgPath = validated
 	}
 
 	bin, baseArgs := m.composeBaseArgs(ctx)
@@ -1948,11 +2005,20 @@ func (m *Manager) ComposeLogs(ctx context.Context, name, configPath string, line
 		lines = 2000
 	}
 
+	validatedCfg := ""
+	if strings.TrimSpace(configPath) != "" {
+		var valErr error
+		validatedCfg, valErr = m.validateComposeConfigPath(ctx, cleanName, configPath)
+		if valErr != nil {
+			return "", valErr
+		}
+	}
+
 	bin, baseArgs := m.composeBaseArgs(ctx)
 	args := append([]string{}, baseArgs...)
 	args = append(args, "-p", cleanName)
-	if strings.TrimSpace(configPath) != "" {
-		args = append(args, "-f", strings.TrimSpace(configPath))
+	if validatedCfg != "" {
+		args = append(args, "-f", validatedCfg)
 	}
 	args = append(args, "logs", "--no-color", "--tail", strconv.Itoa(lines))
 
@@ -1960,8 +2026,8 @@ func (m *Manager) ComposeLogs(ctx context.Context, name, configPath string, line
 	defer cancel()
 
 	cmd := exec.CommandContext(cctx, bin, args...)
-	if strings.TrimSpace(configPath) != "" {
-		cmd.Dir = filepath.Dir(strings.TrimSpace(configPath))
+	if validatedCfg != "" {
+		cmd.Dir = filepath.Dir(validatedCfg)
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
@@ -1986,6 +2052,12 @@ func (m *Manager) AddRegistry(ctx context.Context, name, regURL, username, passw
 	cleanUser := strings.TrimSpace(username)
 	if cleanName == "" || cleanURL == "" {
 		return fmt.Errorf("nama dan URL registri wajib diisi")
+	}
+	if strings.HasPrefix(cleanURL, "-") || !reValidRegistryHost.MatchString(cleanURL) {
+		return fmt.Errorf("format URL registri Docker tidak valid")
+	}
+	if strings.HasPrefix(cleanUser, "-") || strings.ContainsAny(cleanUser, "\x00\r\n") {
+		return fmt.Errorf("username registri Docker tidak valid")
 	}
 
 	loggedIn := false

@@ -3,7 +3,10 @@ package database
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -13,7 +16,46 @@ import (
 	"time"
 )
 
-var validIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_\-]+$`)
+var (
+	validIdentifier      = regexp.MustCompile(`^[a-zA-Z0-9_\-]+$`)
+	validMySQLHostPattern = regexp.MustCompile(`^[a-zA-Z0-9._%\-]{1,64}$`)
+)
+
+// escapeMySQLStringLiteral mengamankan literal string MySQL dengan escape backslash terlebih dahulu sebelum kutip tunggal
+func escapeMySQLStringLiteral(s string) (string, error) {
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return "", fmt.Errorf("nilai mengandung karakter kontrol yang dilarang")
+	}
+	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `'`, `''`)
+	return escaped, nil
+}
+
+// isValidMySQLAccessHost memvalidasi pola host MySQL agar bebas dari injeksi SQL
+func isValidMySQLAccessHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "%" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return true
+	}
+	return validMySQLHostPattern.MatchString(h)
+}
+
+// formatPostgresDollarQuoted membungkus password PostgreSQL dalam dollar-quoting acak yang anti injeksi
+func formatPostgresDollarQuoted(val string) (string, error) {
+	if strings.ContainsAny(val, "\x00\r\n") {
+		return "", fmt.Errorf("kata sandi PostgreSQL mengandung karakter kontrol yang dilarang")
+	}
+	var rb [8]byte
+	_, _ = rand.Read(rb[:])
+	tag := "$fik_" + hex.EncodeToString(rb[:]) + "$"
+	if strings.Contains(val, tag) {
+		return "", fmt.Errorf("kata sandi tidak valid untuk encoding PostgreSQL")
+	}
+	return tag + val + tag, nil
+}
 
 // HostDatabaseInfo merepresentasikan metadata database aktual yang ditemukan di server host
 type HostDatabaseInfo struct {
@@ -200,10 +242,16 @@ func ProvisionDatabase(ctx context.Context, engine, dbName, username, password, 
 		return fmt.Errorf("nama pengguna database hanya boleh memuat huruf, angka, garis bawah, atau strip")
 	}
 
-	escapedPass := strings.ReplaceAll(password, "'", "''")
-
 	switch strings.ToLower(engine) {
 	case "mysql":
+		escapedPass, err := escapeMySQLStringLiteral(password)
+		if err != nil {
+			return fmt.Errorf("kata sandi database tidak valid: %w", err)
+		}
+		cleanHost := strings.TrimSpace(accessHost)
+		if !isValidMySQLAccessHost(cleanHost) {
+			return fmt.Errorf("host akses MySQL %q tidak valid", cleanHost)
+		}
 		queries := []string{
 			fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;", dbName),
 			fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s';", username, escapedPass),
@@ -215,9 +263,11 @@ func ProvisionDatabase(ctx context.Context, engine, dbName, username, password, 
 		}
 
 		// Jika host akses bukan localhost / 127.0.0.1 (misal '%' untuk akses jarak jauh)
-		cleanHost := strings.TrimSpace(accessHost)
 		if cleanHost != "" && cleanHost != "localhost" && cleanHost != "127.0.0.1" {
-			escapedHost := strings.ReplaceAll(cleanHost, "'", "''")
+			escapedHost, err := escapeMySQLStringLiteral(cleanHost)
+			if err != nil {
+				return fmt.Errorf("host akses MySQL tidak valid: %w", err)
+			}
 			queries = append(queries,
 				fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%s' IDENTIFIED BY '%s';", username, escapedHost, escapedPass),
 				fmt.Sprintf("ALTER USER '%s'@'%s' IDENTIFIED BY '%s';", username, escapedHost, escapedPass),
@@ -229,16 +279,23 @@ func ProvisionDatabase(ctx context.Context, engine, dbName, username, password, 
 		return executeMysqlQuery(ctx, strings.Join(queries, " "))
 
 	case "postgresql", "postgres":
-		// 1. Buat atau perbarui role pengguna secara idempoten
-		roleSQL := fmt.Sprintf(`DO $$
+		pgPassLiteral, err := formatPostgresDollarQuoted(password)
+		if err != nil {
+			return err
+		}
+		var doTagBytes [6]byte
+		_, _ = rand.Read(doTagBytes[:])
+		doTag := "$do_" + hex.EncodeToString(doTagBytes[:]) + "$"
+		// 1. Buat atau perbarui role pengguna secara idempoten dengan dollar-quoting ber-tag acak
+		roleSQL := fmt.Sprintf(`DO %s
 BEGIN
    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '%s') THEN
-      CREATE ROLE "%s" WITH LOGIN PASSWORD '%s';
+      CREATE ROLE "%s" WITH LOGIN PASSWORD %s;
    ELSE
-      ALTER ROLE "%s" WITH LOGIN PASSWORD '%s';
+      ALTER ROLE "%s" WITH LOGIN PASSWORD %s;
    END IF;
 END
-$$;`, username, username, escapedPass, username, escapedPass)
+%s;`, doTag, username, username, pgPassLiteral, username, pgPassLiteral, doTag)
 		if err := executePostgresQuery(ctx, "postgres", roleSQL); err != nil {
 			return err
 		}
@@ -314,10 +371,13 @@ func UpdateUserPassword(ctx context.Context, engine, username, newPassword strin
 	if !validIdentifier.MatchString(username) {
 		return fmt.Errorf("nama pengguna database tidak valid")
 	}
-	escapedPass := strings.ReplaceAll(newPassword, "'", "''")
 
 	switch strings.ToLower(engine) {
 	case "mysql":
+		escapedPass, err := escapeMySQLStringLiteral(newPassword)
+		if err != nil {
+			return fmt.Errorf("kata sandi database tidak valid: %w", err)
+		}
 		queries := []string{
 			fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s';", username, escapedPass),
 			fmt.Sprintf("ALTER USER '%s'@'localhost' IDENTIFIED BY '%s';", username, escapedPass),
@@ -329,7 +389,11 @@ func UpdateUserPassword(ctx context.Context, engine, username, newPassword strin
 		return executeMysqlQuery(ctx, strings.Join(queries, " "))
 
 	case "postgresql", "postgres":
-		sql := fmt.Sprintf(`ALTER ROLE "%s" WITH PASSWORD '%s';`, username, escapedPass)
+		pgPassLiteral, err := formatPostgresDollarQuoted(newPassword)
+		if err != nil {
+			return err
+		}
+		sql := fmt.Sprintf(`ALTER ROLE "%s" WITH PASSWORD %s;`, username, pgPassLiteral)
 		return executePostgresQuery(ctx, "postgres", sql)
 
 	default:
@@ -343,13 +407,19 @@ func UpdateRootPassword(ctx context.Context, engine, newPassword string) error {
 	if len(newPassword) < 6 {
 		return fmt.Errorf("kata sandi root minimal 6 karakter")
 	}
+	if strings.ContainsAny(newPassword, "\x00\r\n") {
+		return fmt.Errorf("kata sandi root tidak boleh mengandung baris baru atau karakter kontrol")
+	}
 	if runtime.GOOS != "linux" {
 		return nil
 	}
 
-	escapedPass := strings.ReplaceAll(newPassword, "'", "''")
 	switch strings.ToLower(engine) {
 	case "mysql":
+		escapedPass, err := escapeMySQLStringLiteral(newPassword)
+		if err != nil {
+			return err
+		}
 		queries := []string{
 			fmt.Sprintf("ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';", escapedPass),
 			fmt.Sprintf("ALTER USER IF EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '%s';", escapedPass),
@@ -358,7 +428,11 @@ func UpdateRootPassword(ctx context.Context, engine, newPassword string) error {
 		return executeMysqlQuery(ctx, strings.Join(queries, " "))
 
 	case "postgresql", "postgres":
-		return executePostgresQuery(ctx, "postgres", fmt.Sprintf("ALTER USER postgres WITH PASSWORD '%s';", escapedPass))
+		pgPassLiteral, err := formatPostgresDollarQuoted(newPassword)
+		if err != nil {
+			return err
+		}
+		return executePostgresQuery(ctx, "postgres", fmt.Sprintf("ALTER USER postgres WITH PASSWORD %s;", pgPassLiteral))
 
 	case "redis":
 		// Terapkan requirepass secara langsung di runtime Redis dan persist ke redis.conf

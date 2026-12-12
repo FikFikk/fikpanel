@@ -414,10 +414,11 @@ func (s *Server) handleDumpDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dir := backupDirPath()
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("gagal menyiapkan direktori backup: %v", err)})
 		return
 	}
+	_ = os.Chmod(dir, 0o700)
 
 	ts := time.Now().Format("20060102-150405")
 	fileName := fmt.Sprintf("db_%s_%s_%s.sql.gz", engine, name, ts)
@@ -427,8 +428,8 @@ func (s *Server) handleDumpDatabase(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if runtime.GOOS != "linux" {
-		// Lingkungan pengembangan lokal: buat berkas .sql.gz valid agar alur unduh & restore dapat diuji
-		f, err := os.Create(targetPath)
+		// Lingkungan pengembangan lokal: buat berkas .sql.gz privat (0600) agar alur unduh & restore dapat diuji
+		f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -477,7 +478,7 @@ func dumpSingleDatabaseToGzip(ctx context.Context, engine, dbName, targetPath st
 		if dbName == "*" || dbName == "" {
 			args = append(args, "--all-databases")
 		} else {
-			args = append(args, dbName)
+			args = append(args, "--", dbName)
 		}
 		dumpBin := "mysqldump"
 		if _, err := exec.LookPath("mariadb-dump"); err == nil {
@@ -502,7 +503,7 @@ func dumpSingleDatabaseToGzip(ctx context.Context, engine, dbName, targetPath st
 		return fmt.Errorf("dump SQL tidak didukung untuk engine %s", engine)
 	}
 
-	outFile, err := os.Create(targetPath)
+	outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("gagal membuat berkas backup: %w", err)
 	}

@@ -128,6 +128,7 @@ for (const file of files) {
       ['SEC001', /\{@html\s/g, '{@html} dilarang — render teks biasa agar otomatis di-escape'],
       ['SEC003', /(?<![\w.])fetch\(/g, 'fetch() langsung dilarang — gunakan apiFetch dari lib/api'],
       ['SEC004', /\beval\(|new Function\(|\.innerHTML\s*=|\.outerHTML\s*=|document\.write\(/g, 'API rawan XSS dilarang'],
+      ['SEC005', /\.bind(?:Tooltip|Popup)\(\s*`[^`]*</g, 'HTML string di bindTooltip/bindPopup dilarang (risiko XSS) — bangun elemen DOM dengan textContent'],
       ['UX001', /(?<![\w.])(?:window\.)?(?:confirm|alert|prompt)\(/g, 'dialog native dilarang — gunakan confirmDialog() / notify()'],
     ];
     for (const [rule, re, msg] of rules) {

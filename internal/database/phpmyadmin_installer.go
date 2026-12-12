@@ -201,22 +201,23 @@ func InstallPhpMyAdminFiles(ctx context.Context, version string, logLine func(st
 		return "", fmt.Errorf("gagal mengekstrak berkas arsip phpMyAdmin: %w", err)
 	}
 
-	// Langkah 5: Membuat direktori upload dan session temporer
+	// Langkah 5: Membuat direktori upload dan session temporer (0750, bukan 0777 world-writable)
 	logLine("Langkah 5/8: Menyiapkan direktori temporer upload dan session cache...")
 	tmpDir := filepath.Join(targetDir, "tmp")
-	_ = os.MkdirAll(tmpDir, 0777)
-	_ = os.Chmod(tmpDir, 0777)
+	_ = os.MkdirAll(tmpDir, 0750)
+	_ = os.Chmod(tmpDir, 0750)
 
 	// Langkah 6: Membuat berkas konfigurasi config.inc.php resmi
 	logLine("Langkah 6/8: Menghasilkan 32-byte Blowfish Secret dan mengonfigurasi config.inc.php...")
 	ensureConfigFile(targetDir)
 
-	// Langkah 7: Mengatur izin akses berkas di Linux
+	// Langkah 7: Mengatur izin akses berkas di Linux (kode phpMyAdmin milik root read-only, hanya tmp/ yang dapat ditulis www-data)
 	if runtime.GOOS == "linux" {
-		logLine("Langkah 7/8: Mengatur kepemilikan izin berkas (chown / chmod)...")
-		_ = exec.Command("chown", "-R", "www-data:www-data", targetDir).Run()
-		_ = exec.Command("chmod", "-R", "755", targetDir).Run()
-		_ = exec.Command("chmod", "777", tmpDir).Run()
+		logLine("Langkah 7/8: Mengatur kepemilikan izin berkas (root read-only + tmp www-data)...")
+		_ = exec.Command("chown", "-R", "root:root", targetDir).Run()
+		_ = exec.Command("chmod", "-R", "u=rwX,go=rX", targetDir).Run()
+		_ = exec.Command("chown", "-R", "www-data:www-data", tmpDir).Run()
+		_ = exec.Command("chmod", "0750", tmpDir).Run()
 	} else {
 		logLine("Langkah 7/8: Memverifikasi perizinan berkas direktori...")
 	}
@@ -258,7 +259,7 @@ $cfg['Servers'][$i]['auth_type'] = 'cookie';
 $cfg['Servers'][$i]['host'] = '127.0.0.1';
 $cfg['Servers'][$i]['port'] = '3306';
 $cfg['Servers'][$i]['compress'] = false;
-$cfg['Servers'][$i]['AllowNoPassword'] = true;
+$cfg['Servers'][$i]['AllowNoPassword'] = false;
 $cfg['Servers'][$i]['hide_db'] = '^(information_schema|performance_schema|mysql|sys)$';
 
 $cfg['UploadDir'] = '';

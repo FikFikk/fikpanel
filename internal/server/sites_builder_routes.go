@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -405,12 +406,16 @@ func (s *Server) handleGitDevicePoll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleGitDisconnect menghapus kredensial akun GitHub dari server
+// handleGitDisconnect menghapus kredensial akun GitHub dari server termasuk sisa file .git-credentials
 func (s *Server) handleGitDisconnect(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.SetSetting(r.Context(), "github_mode", "")
 	_ = s.store.SetSetting(r.Context(), "github_token", "")
 	_ = s.store.SetSetting(r.Context(), "github_username", "")
 	_ = s.store.SetSetting(r.Context(), "github_avatar", "")
+	if runtime.GOOS != "windows" {
+		_ = os.Remove("/root/.git-credentials")
+		_ = exec.CommandContext(r.Context(), "git", "config", "--global", "--unset-all", "credential.helper").Run()
+	}
 	s.auditSite(r, "git.disconnect", "github", true, "Memutuskan koneksi akun GitHub")
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
@@ -661,7 +666,6 @@ func (s *Server) handleListSiteBackupArchives(w http.ResponseWriter, r *http.Req
 		"/www/backup/site",
 		"/var/backups",
 		"/root",
-		"/tmp",
 	}
 
 	seen := map[string]bool{}
@@ -852,17 +856,15 @@ func (s *Server) applyPostSiteProvisioning(ctx context.Context, created *store.S
 		}
 	}
 
-	// 4b. Auto-Create / Update Akun Super Admin Laravel / Filament beserta Role super_admin
-	if created.Kind == "php" && created.RootPath != "" && runtime.GOOS != "windows" {
+	// 4b. Buat Akun Super Admin Laravel / Filament hanya bila diminta eksplisit oleh admin (tanpa sandi bawaan lemah)
+	if created.Kind == "php" && created.RootPath != "" && runtime.GOOS != "windows" && in.CreateAdmin {
 		targetDir := created.RootPath
 		if filepath.Base(targetDir) == "public" {
 			targetDir = filepath.Dir(targetDir)
 		}
 		_, errArtisan := os.Stat(filepath.Join(targetDir, "artisan"))
-		compBytes, _ := os.ReadFile(filepath.Join(targetDir, "composer.json"))
-		hasFilament := strings.Contains(strings.ToLower(string(compBytes)), "filament/filament")
 
-		if errArtisan == nil && (in.CreateAdmin || hasFilament) {
+		if errArtisan == nil {
 			adminName := strings.TrimSpace(in.AdminName)
 			if adminName == "" {
 				adminName = "Super Admin"
@@ -871,15 +873,20 @@ func (s *Server) applyPostSiteProvisioning(ctx context.Context, created *store.S
 			if adminEmail == "" {
 				adminEmail = "admin@" + created.Domain
 			}
-			adminPass := in.AdminPass
-			if strings.TrimSpace(adminPass) == "" {
-				adminPass = "admin12345"
+			adminPass := strings.TrimSpace(in.AdminPass)
+			generatedPass := false
+			if adminPass == "" {
+				adminPass = "Fik_" + randomSecretHex(10)
+				generatedPass = true
 			}
 			updateSiteDeployProgress(created.Domain, 90, "admin", "Membuat akun Super Admin ("+adminEmail+") & role super_admin...")
 			if err := s.provisionLaravelSuperAdmin(ctx, created, adminName, adminEmail, adminPass); err != nil {
 				notes["admin_warning"] = err.Error()
 			} else {
 				notes["admin_email"] = adminEmail
+				if generatedPass {
+					notes["admin_password_generated"] = "true"
+				}
 			}
 		}
 	}
@@ -932,34 +939,46 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 	_ = os.Remove(filepath.Join(site.RootPath, "main.go"))
 	_ = os.Remove(filepath.Join(site.RootPath, "main.py"))
 
-	authURL := repoURL
-	if githubToken != "" && strings.HasPrefix(repoURL, "https://github.com/") {
-		authURL = strings.Replace(repoURL, "https://github.com/", "https://x-access-token:"+githubToken+"@github.com/", 1)
+	if branch != "" && !isSafeGitBranch(branch) {
+		return fmt.Errorf("nama branch Git tidak valid: %q", branch)
+	}
+	if strings.HasPrefix(strings.TrimSpace(repoURL), "-") {
+		return fmt.Errorf("URL repositori Git tidak valid")
 	}
 
 	tmpDir := targetDir + "_git_tmp"
 	_ = os.RemoveAll(tmpDir)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return fmt.Errorf("gagal menyiapkan direktori clone sementara: %w", err)
+	}
+	_ = exec.CommandContext(ctx, "chown", "www-data:www-data", tmpDir).Run()
 
-	args := []string{"clone", "--depth", "1"}
+	// Matikan hooks & fsmonitor dan teruskan token melalui header sementara di environment (bukan di argumen URL)
+	args := []string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"clone", "--depth", "1",
+	}
 	if branch != "" {
 		args = append(args, "-b", branch)
 	}
-	args = append(args, authURL, tmpDir)
+	args = append(args, "--", repoURL, tmpDir)
 
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
+	baseGitEnv := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new", "HOME=/var/www")
+	if githubToken != "" && strings.HasPrefix(repoURL, "https://github.com/") {
+		baseGitEnv = buildGitAuthEnv(baseGitEnv, githubToken)
+	}
+
 	cmd := exec.CommandContext(cctx, "git", args...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new")
+	cmd.Env = baseGitEnv
+	configureSiteCmdAsWebUser(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		cleanOut := strings.ReplaceAll(string(out), githubToken, "***")
 		return fmt.Errorf("git clone gagal: %s", strings.TrimSpace(cleanOut))
-	}
-
-	// Reset remote URL agar token tidak tersimpan dalam teks polos di .git/config
-	if authURL != repoURL {
-		_ = exec.CommandContext(cctx, "git", "-C", tmpDir, "remote", "set-url", "origin", repoURL).Run()
 	}
 
 	// Pindahkan seluruh isi tmpDir ke targetDir tanpa melalui shell
@@ -971,33 +990,34 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 	}
 	_ = os.RemoveAll(tmpDir)
 
-	// Sinkronkan safe.directory & kredensial Git global agar 'git pull' manual di Terminal maupun via UI berjalan mulus
-	s.syncGitGlobalCredentials(ctx, targetDir)
-
-	// Deteksi otomatis PORT pada ecosystem.config.cjs / ecosystem.config.js dan selaraskan upstream Nginx
+	// Deteksi otomatis PORT pada ecosystem.config.cjs / ecosystem.config.js dengan batasan rentang aman (3000-9999, bukan port panel/terpakai)
 	appPort := "3000"
 	if u, err := url.Parse(site.Upstream); err == nil && u.Port() != "" {
 		appPort = u.Port()
 	}
 	for _, ecoName := range []string{"ecosystem.config.cjs", "ecosystem.config.js"} {
-		if raw, err := os.ReadFile(filepath.Join(targetDir, ecoName)); err == nil {
+		if raw, err := readRegularFileNoSymlink(filepath.Join(targetDir, ecoName), 512*1024); err == nil {
 			if m := ecosystemPortRegex.FindStringSubmatch(string(raw)); len(m) == 2 && m[1] != "" {
-				appPort = m[1]
-				newUpstream := "http://127.0.0.1:" + appPort
-				if site.Upstream != newUpstream && (site.Kind == "node" || site.Kind == "proxy") {
-					site.Upstream = newUpstream
-					_ = s.store.UpdateSite(ctx, site)
-					_ = s.sites.Apply(ctx, site, "")
+				if pNum, pErr := strconv.Atoi(m[1]); pErr == nil && pNum >= 3000 && pNum <= 9999 && pNum != 1405 {
+					newUpstream := "http://127.0.0.1:" + m[1]
+					if !s.isUpstreamPortTaken(ctx, newUpstream, site.ID) {
+						appPort = m[1]
+						if site.Upstream != newUpstream && (site.Kind == "node" || site.Kind == "proxy") {
+							site.Upstream = newUpstream
+							_ = s.store.UpdateSite(ctx, site)
+							_ = s.sites.Apply(ctx, site, "")
+						}
+					}
 				}
 				break
 			}
 		}
 	}
 
-	// Injeksi & sinkronisasi file .env otomatis (selalu perbarui kredensial DB agar tidak tertinggal .env lama saat re-deploy)
+	// Injeksi & sinkronisasi file .env otomatis (anti symlink)
 	envPath := filepath.Join(targetDir, ".env")
 	existingAppKey := ""
-	if rawOldEnv, err := os.ReadFile(envPath); err == nil {
+	if rawOldEnv, err := readRegularFileNoSymlink(envPath, 2*1024*1024); err == nil {
 		for _, line := range strings.Split(string(rawOldEnv), "\n") {
 			trimmed := strings.TrimSpace(line)
 			if strings.HasPrefix(trimmed, "APP_KEY=") && len(trimmed) > len("APP_KEY=") {
@@ -1013,15 +1033,13 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 		}
 	}
 	{
-		// Deteksi apakah proyek memakai Filament namun model User belum mengimplementasikan FilamentUser (canAccessPanel)
-		// Pada Filament, jika User tidak mengimplementasikan FilamentUser, APP_ENV selain 'local' otomatis ditolak 403 Forbidden
+		// Pertahankan APP_ENV=production demi keamanan; tampilkan peringatan apabila User belum mengimplementasikan FilamentUser
 		appEnvValue := "production"
-		if rawComp, err := os.ReadFile(filepath.Join(targetDir, "composer.json")); err == nil && strings.Contains(string(rawComp), "filament/filament") {
-			if rawUserModel, err := os.ReadFile(filepath.Join(targetDir, "app", "Models", "User.php")); err == nil {
+		if rawComp, err := readRegularFileNoSymlink(filepath.Join(targetDir, "composer.json"), 2*1024*1024); err == nil && strings.Contains(string(rawComp), "filament/filament") {
+			if rawUserModel, err := readRegularFileNoSymlink(filepath.Join(targetDir, "app", "Models", "User.php"), 512*1024); err == nil {
 				if !strings.Contains(string(rawUserModel), "FilamentUser") && !strings.Contains(string(rawUserModel), "canAccessPanel") {
-					appEnvValue = "local"
 					if notes != nil {
-						notes["filament_user_warning"] = "Model User.php belum mengimplementasikan FilamentUser; APP_ENV sementara disetel ke 'local' agar panel tidak 403. Implementasikan FilamentUser lalu ubah APP_ENV=production."
+						notes["filament_user_warning"] = "Model User.php belum mengimplementasikan FilamentUser; tambahkan implementasi FilamentUser::canAccessPanel() agar login Filament diizinkan pada APP_ENV=production."
 					}
 				}
 			}
@@ -1368,11 +1386,24 @@ func phpVersionLabel(v string) string {
 	return v
 }
 
-// extractBackupToSite mengekstrak arsip .tar.gz / .tgz / .zip ke direktori root situs dan memulihkan dump SQL jika tersedia
+// extractBackupToSite mengekstrak arsip .tar.gz / .tgz / .zip secara aman dari direktori backup tepercaya
 func (s *Server) extractBackupToSite(ctx context.Context, site *store.Site, archivePath, dbName string) error {
 	cleanPath := filepath.Clean(archivePath)
-	if _, err := os.Stat(cleanPath); err != nil {
-		return fmt.Errorf("berkas arsip tidak ditemukan: %s", cleanPath)
+	// Batasi lokasi arsip hanya dari direktori backup tepercaya (menolak /tmp dan symlink)
+	allowedRoots := []string{"/var/backups/fikpanel", "/home/fikpanel/backups", "/www/backup/site", "/var/backups", "/root"}
+	allowed := false
+	for _, root := range allowedRoots {
+		if rel, err := filepath.Rel(root, cleanPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return fmt.Errorf("lokasi berkas arsip tidak diizinkan: %s", cleanPath)
+	}
+	lst, err := os.Lstat(cleanPath)
+	if err != nil || !lst.Mode().IsRegular() {
+		return fmt.Errorf("berkas arsip tidak ditemukan atau bukan berkas reguler: %s", cleanPath)
 	}
 	targetDir := site.RootPath
 	if filepath.Base(targetDir) == "public" {
@@ -1381,6 +1412,7 @@ func (s *Server) extractBackupToSite(ctx context.Context, site *store.Site, arch
 	_ = os.MkdirAll(targetDir, 0o755)
 	_ = os.Remove(filepath.Join(site.RootPath, "index.html"))
 	_ = os.Remove(filepath.Join(site.RootPath, "index.php"))
+	_ = exec.CommandContext(ctx, "chown", "-R", "-h", "www-data:www-data", targetDir).Run()
 
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -1388,9 +1420,9 @@ func (s *Server) extractBackupToSite(ctx context.Context, site *store.Site, arch
 	lower := strings.ToLower(cleanPath)
 	var cmd *exec.Cmd
 	if strings.HasSuffix(lower, ".zip") {
-		cmd = exec.CommandContext(cctx, "unzip", "-o", cleanPath, "-d", targetDir)
+		cmd = exec.CommandContext(cctx, "unzip", "-o", "-d", targetDir, "--", cleanPath)
 	} else {
-		cmd = exec.CommandContext(cctx, "tar", "-xzf", cleanPath, "-C", targetDir)
+		cmd = exec.CommandContext(cctx, "tar", "--no-same-owner", "--no-same-permissions", "-xzf", cleanPath, "-C", targetDir)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("gagal mengekstrak arsip: %s", strings.TrimSpace(string(out)))
@@ -1398,30 +1430,32 @@ func (s *Server) extractBackupToSite(ctx context.Context, site *store.Site, arch
 
 	// Jika hasil ekstraksi merupakan proyek Laravel/Symfony dengan subfolder public/index.php, arahkan root_path ke /public
 	pubIndex := filepath.Join(targetDir, "public", "index.php")
-	if st, err := os.Stat(pubIndex); err == nil && !st.IsDir() {
+	if st, err := os.Lstat(pubIndex); err == nil && st.Mode().IsRegular() {
 		newRoot := filepath.ToSlash(filepath.Join(targetDir, "public"))
 		if site.RootPath != newRoot {
 			site.RootPath = newRoot
 			_ = s.store.UpdateSite(ctx, site)
 			_ = s.sites.Apply(ctx, site, "")
 		}
-		_ = exec.CommandContext(cctx, "bash", "-c", fmt.Sprintf("chown -R www-data:www-data %q/storage %q/bootstrap/cache %q/.env 2>/dev/null; chmod -R 775 %q/storage %q/bootstrap/cache 2>/dev/null", targetDir, targetDir, targetDir, targetDir, targetDir)).Run()
 	}
+	fixSiteWebPermissions(cctx, targetDir, site)
 
-	// Jika ada berkas dump SQL di dalam arsip (misal database-backup-*.sql) dan database tersedia, impor secara otomatis
-	if dbName != "" {
+	// Jika ada berkas dump SQL reguler di dalam arsip dan nama database valid, impor secara aman
+	if dbName != "" && database.IsValidIdentifier(dbName) {
 		if matches, err := filepath.Glob(filepath.Join(targetDir, "database-backup-*.sql")); err == nil && len(matches) > 0 {
-			sqlFile, err := os.Open(matches[0])
-			if err == nil {
-				var importCmd *exec.Cmd
-				if _, err := os.Stat("/etc/mysql/debian.cnf"); err == nil {
-					importCmd = exec.CommandContext(cctx, "mysql", "--defaults-file=/etc/mysql/debian.cnf", dbName)
-				} else {
-					importCmd = exec.CommandContext(cctx, "mysql", "-u", "root", dbName)
+			if st, sErr := os.Lstat(matches[0]); sErr == nil && st.Mode().IsRegular() {
+				sqlFile, err := os.Open(matches[0])
+				if err == nil {
+					var importCmd *exec.Cmd
+					if _, err := os.Stat("/etc/mysql/debian.cnf"); err == nil {
+						importCmd = exec.CommandContext(cctx, "mysql", "--defaults-file=/etc/mysql/debian.cnf", "--", dbName)
+					} else {
+						importCmd = exec.CommandContext(cctx, "mysql", "-u", "root", "--", dbName)
+					}
+					importCmd.Stdin = sqlFile
+					_ = importCmd.Run()
+					_ = sqlFile.Close()
 				}
-				importCmd.Stdin = sqlFile
-				_ = importCmd.Run()
-				_ = sqlFile.Close()
 			}
 		}
 	}
@@ -1539,7 +1573,7 @@ func (s *Server) handleBatchCreateSites(w http.ResponseWriter, r *http.Request) 
 			}
 			in.DBName = cleanDom + "_db"
 			in.DBUser = cleanDom + "_u"
-			in.DBPass = fmt.Sprintf("Fik_%d_Db!", time.Now().UnixNano()%100000)
+			in.DBPass = "Fik_" + randomSecretHex(12)
 		}
 
 		siteObj, err := s.buildSite(r, in, &store.Site{SSLMode: "none", ForceHTTPS: 1, Enabled: 1})
@@ -1712,12 +1746,18 @@ func (s *Server) provisionLaravelSuperAdmin(ctx context.Context, site *store.Sit
 	}
 
 	phpBin := resolvePHPBinary(site.PHPVersion)
-	// Jika proyek menggunakan bezhansalleh/filament-shield, pastikan kebijakan (policies) dan permission telah digenerate
-	if rawComp, err := os.ReadFile(filepath.Join(projectDir, "composer.json")); err == nil && strings.Contains(strings.ToLower(string(rawComp)), "bezhansalleh/filament-shield") {
+	// Jika proyek menggunakan bezhansalleh/filament-shield, jalankan sebagai www-data untuk mengisolasi privilege
+	if rawComp, err := readRegularFileNoSymlink(filepath.Join(projectDir, "composer.json"), 2*1024*1024); err == nil && strings.Contains(strings.ToLower(string(rawComp)), "bezhansalleh/filament-shield") {
 		sctx, scancel := context.WithTimeout(ctx, 45*time.Second)
-		shieldCmd := exec.CommandContext(sctx, "sh", "-c", fmt.Sprintf("(%s artisan shield:generate --all --panel=admin --no-interaction 2>/dev/null || %s artisan shield:generate --all --no-interaction 2>/dev/null || true)", phpBin, phpBin))
+		shieldCmd := exec.CommandContext(sctx, phpBin, "artisan", "shield:generate", "--all", "--panel=admin", "--no-interaction")
 		shieldCmd.Dir = projectDir
-		_ = shieldCmd.Run()
+		configureSiteCmdAsWebUser(shieldCmd)
+		if shieldCmd.Run() != nil {
+			shieldCmd2 := exec.CommandContext(sctx, phpBin, "artisan", "shield:generate", "--all", "--no-interaction")
+			shieldCmd2.Dir = projectDir
+			configureSiteCmdAsWebUser(shieldCmd2)
+			_ = shieldCmd2.Run()
+		}
 		scancel()
 	}
 
@@ -1822,15 +1862,19 @@ echo "OK:" . $u->id;
 		"FIK_ADMIN_EMAIL="+adminEmail,
 		"FIK_ADMIN_PASS="+adminPass,
 	)
+	configureSiteCmdAsWebUser(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("gagal membuat akun Super Admin: %s", strings.TrimSpace(string(out)))
 	}
 
-	// Pastikan permission cache & log tetap dimiliki oleh www-data
-	permCmd := exec.CommandContext(pctx, "sh", "-c", "chown -R www-data:www-data storage bootstrap/cache 2>/dev/null || true")
-	permCmd.Dir = projectDir
-	_ = permCmd.Run()
+	// Pastikan permission cache & log tetap dimiliki oleh www-data tanpa mengikuti symlink
+	for _, sub := range []string{"storage", "bootstrap/cache"} {
+		subPath := filepath.Join(projectDir, sub)
+		if st, statErr := os.Lstat(subPath); statErr == nil && st.IsDir() {
+			_ = exec.CommandContext(pctx, "chown", "-R", "-h", "www-data:www-data", subPath).Run()
+		}
+	}
 
 	return nil
 }
@@ -1879,6 +1923,7 @@ echo json_encode($out);
 	defer cancel()
 	cmd := exec.CommandContext(lctx, resolvePHPBinary(phpVersion), "-r", phpScript)
 	cmd.Dir = projectDir
+	configureSiteCmdAsWebUser(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return []LaravelAdminUserItem{}, hasArtisan, isFilament
@@ -2261,29 +2306,8 @@ func extractCleanRepoSlug(rawURL string) string {
 	return strings.TrimSuffix(rawURL, ".git")
 }
 
-var gitCredSyncedOnce sync.Once
-
-// syncGitGlobalCredentials mengatur safe.directory serta credential.helper global untuk root
-// agar perintah 'git pull' di Web Terminal maupun tombol UI pada repositori privat GitHub berjalan tanpa error autentikasi/ownership.
-func (s *Server) syncGitGlobalCredentials(ctx context.Context, projectDir string) {
-	if runtime.GOOS == "windows" {
-		return
-	}
-	_ = exec.CommandContext(ctx, "git", "config", "--global", "--replace-all", "safe.directory", "*").Run()
-	_ = exec.CommandContext(ctx, "git", "config", "--global", "core.fileMode", "false").Run()
-	if strings.TrimSpace(projectDir) != "" {
-		_ = exec.CommandContext(ctx, "git", "config", "--global", "--add", "safe.directory", projectDir).Run()
-		_ = exec.CommandContext(ctx, "git", "-C", projectDir, "config", "core.fileMode", "false").Run()
-	}
-	token, _ := s.store.GetSetting(ctx, "github_token")
-	if strings.TrimSpace(token) == "" {
-		return
-	}
-	credFile := "/root/.git-credentials"
-	credLine := fmt.Sprintf("https://x-access-token:%s@github.com\n", strings.TrimSpace(token))
-	_ = os.WriteFile(credFile, []byte(credLine), 0o600)
-	_ = exec.CommandContext(ctx, "git", "config", "--global", "credential.helper", "store --file="+credFile).Run()
-}
+// syncGitGlobalCredentials dinonaktifkan demi keamanan: PAT tidak lagi ditulis ke /root/.git-credentials dan safe.directory "*" tidak digunakan
+func (s *Server) syncGitGlobalCredentials(_ context.Context, _ string) {}
 
 // inspectProjectCICDMeta mendeteksi apakah proyek menggunakan pipeline CI/CD (GitHub Actions, Action Runner, GitLab CI, dll.)
 func inspectProjectCICDMeta(projectDir string) (hasCICD bool, provider string) {
@@ -2371,33 +2395,13 @@ func (s *Server) enrichSiteRuntimeMeta(ctx context.Context, site *store.Site, ng
 	// Deteksi status process manager terkelola (PM2 / systemd) serta Queue Worker Laravel
 	site.ProcessManager, site.ProcessUnit, site.ProcessState, site.QueueWorkerEnabled = inspectSiteProcess(ctx, site)
 
-	// Deteksi atau lengkapi metadata framework dan runtime cerdas
+	// Lengkapi label framework saja tanpa mengubah kind/vhost secara diam-diam saat read-only listing
 	rt := discovery.DetectProjectRuntime(site.RootPath, site.Upstream, site.Domain)
-	needDBUpdate := false
 	if site.Framework == "" && rt.Framework != "" {
 		site.Framework = rt.Framework
-		needDBUpdate = true
-	}
-	// Perbaiki situs yang sebelumnya keliru diklasifikasikan sebagai static padahal aplikasi PHP/Laravel
-	if site.Kind == "static" && rt.Kind == "php" {
-		site.Kind = "php"
-		site.Framework = rt.Framework
-		if site.PHPVersion == "" {
-			site.PHPVersion = rt.PHPVersion
+		if site.ID > 0 {
+			_ = s.store.UpdateSite(context.Background(), site)
 		}
-		needDBUpdate = true
-		if s.sites != nil {
-			_ = s.sites.Apply(context.Background(), site, "")
-		}
-	}
-	if needDBUpdate && site.ID > 0 {
-		_ = s.store.UpdateSite(context.Background(), site)
-	}
-
-	if hasGit {
-		gitCredSyncedOnce.Do(func() {
-			go s.syncGitGlobalCredentials(context.Background(), projectDir)
-		})
 	}
 }
 

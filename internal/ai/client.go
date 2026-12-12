@@ -90,16 +90,28 @@ func (c *Client) GenerateSystemPrompt(ctx context.Context) string {
 	return sb.String()
 }
 
-// RedactSecrets menyensor token, password, atau kunci privat dari teks (BR-04)
+// RedactSecrets menyensor token, password, flag CLI sensitif, DSN, atau kunci privat dari teks (BR-04)
 func RedactSecrets(text string) string {
-	patterns := []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(api[_-]?key|secret|password|passwd|token|bearer)\s*[:=]\s*["']?([a-zA-Z0-9_\-\.]{8,})["']?`),
+	keyValPatterns := []*regexp.Regexp{
+		regexp.MustCompile(`(?i)(app_key|api[_-]?key|secret|password|passwd|pwd|token|bearer)\s*[:=]\s*["']?([^\s"']{6,})["']?`),
+		regexp.MustCompile(`(?i)(--(?:requirepass|password|passwd|token|secret|api-key|auth-token))\s+([^\s"']+)`),
+		regexp.MustCompile(`(?i)(define\s*\(\s*['"][^'"]*(?:PASS|SECRET|KEY|TOKEN)[^'"]*['"]\s*,\s*['"])([^'"]+)(['"]\s*\))`),
+	}
+	directPatterns := []*regexp.Regexp{
 		regexp.MustCompile(`sk-[a-zA-Z0-9_\-]{20,}`),
+		regexp.MustCompile(`(?:ghp|gho|ghu|ghs|ghr|fkp)_[a-zA-Z0-9_]{20,}`),
+		regexp.MustCompile(`AIza[0-9A-Za-z_\-]{30,}`),
 		regexp.MustCompile(`-----BEGIN [A-Z ]+ PRIVATE KEY-----[\s\S]+?-----END [A-Z ]+ PRIVATE KEY-----`),
 	}
+	dsnPattern := regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.\-]*://[^:@/\s]+:)([^@/\s]+)(@)`)
+
 	result := text
-	for _, p := range patterns {
-		result = p.ReplaceAllString(result, `$1: [TEREDAKSI-SECRET]`)
+	result = keyValPatterns[0].ReplaceAllString(result, `$1=[TEREDAKSI-SECRET]`)
+	result = keyValPatterns[1].ReplaceAllString(result, `$1 [TEREDAKSI-SECRET]`)
+	result = keyValPatterns[2].ReplaceAllString(result, `${1}[TEREDAKSI-SECRET]${3}`)
+	result = dsnPattern.ReplaceAllString(result, `${1}[TEREDAKSI-SECRET]${3}`)
+	for _, p := range directPatterns {
+		result = p.ReplaceAllString(result, `[TEREDAKSI-SECRET]`)
 	}
 	return result
 }
@@ -253,6 +265,8 @@ func (c *Client) callOpenAICompat(ctx context.Context, p *store.AIProvider, syst
 		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	// Kirim Gemini API key lewat header x-goog-api-key (bukan query string ?key=) agar tidak pernah bocor di error URL
+	httpReq.Header.Set("x-goog-api-key", p.APIKey)
 	httpReq.Header.Set("Accept", "application/json")
 	if p.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
@@ -338,6 +352,8 @@ func (c *Client) callAnthropic(ctx context.Context, p *store.AIProvider, systemP
 		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	// Kirim Gemini API key lewat header x-goog-api-key (bukan query string ?key=) agar tidak pernah bocor di error URL
+	httpReq.Header.Set("x-goog-api-key", p.APIKey)
 	httpReq.Header.Set("x-api-key", p.APIKey)
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
 
@@ -381,7 +397,7 @@ func (c *Client) callGeminiNative(ctx context.Context, p *store.AIProvider, syst
 	if baseURL == "" {
 		baseURL = "https://generativelanguage.googleapis.com/v1beta"
 	}
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s", baseURL, p.Model, p.APIKey)
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent", baseURL, p.Model)
 
 	type Part struct {
 		Text string `json:"text"`
@@ -420,6 +436,8 @@ func (c *Client) callGeminiNative(ctx context.Context, p *store.AIProvider, syst
 		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	// Kirim Gemini API key lewat header x-goog-api-key (bukan query string ?key=) agar tidak pernah bocor di error URL
+	httpReq.Header.Set("x-goog-api-key", p.APIKey)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {

@@ -63,12 +63,12 @@ func TestSiteDeployConfigWebhookAndSchedulerRoutes(t *testing.T) {
 		t.Fatalf("Inisialisasi SiteDeployConfig tidak sesuai: %+v", infoResp.Config)
 	}
 
-	// 2. Webhook ditolak 403 saat belum diaktifkan
+	// 2. Webhook ditolak seragam 401 saat belum diaktifkan (anti enumerasi ID situs/status webhook)
 	reqWhOff := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/webhooks/git/%d/%s", site.ID, infoResp.Config.WebhookSecret), bytes.NewReader([]byte(`{}`)))
 	wWhOff := httptest.NewRecorder()
 	srv.server.Handler.ServeHTTP(wWhOff, reqWhOff)
-	if wWhOff.Code != http.StatusForbidden {
-		t.Fatalf("Diharapkan 403 saat webhook nonaktif, didapat: %d", wWhOff.Code)
+	if wWhOff.Code != http.StatusUnauthorized {
+		t.Fatalf("Diharapkan 401 seragam saat webhook nonaktif, didapat: %d", wWhOff.Code)
 	}
 
 	// 3. Aktifkan webhook & rotasi secret via PUT /api/sites/{id}/deploy/config

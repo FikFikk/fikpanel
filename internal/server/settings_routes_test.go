@@ -223,7 +223,25 @@ func TestSettingsSuiteEndToEnd(t *testing.T) {
 		t.Fatalf("Revoke other sessions gagal: %d %s", wRev.Code, wRev.Body.String())
 	}
 
-	// 4. Uji snapshot SQLite VACUUM INTO & Export/Import konfigurasi (F)
+	// 4. Uji snapshot SQLite VACUUM INTO (wajib buka Vault terlebih dahulu) & Export/Import konfigurasi (F)
+	reqBakLocked := httptest.NewRequest("GET", "/api/settings/backup/db", nil)
+	reqBakLocked.AddCookie(cookie)
+	wBakLocked := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wBakLocked, reqBakLocked)
+	if wBakLocked.Code != http.StatusLocked {
+		t.Fatalf("Unduhan snapshot SQLite tanpa Vault unlock seharusnya 423, dapat %d", wBakLocked.Code)
+	}
+
+	reqUnlock := httptest.NewRequest("POST", "/api/auth/vault/unlock/password", bytes.NewBufferString(`{"password":"Rahasia123!"}`))
+	reqUnlock.Header.Set("Content-Type", "application/json")
+	reqUnlock.Header.Set("X-Panel-Request", "1")
+	reqUnlock.AddCookie(cookie)
+	wUnlock := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wUnlock, reqUnlock)
+	if wUnlock.Code != http.StatusOK {
+		t.Fatalf("Unlock Vault gagal: %d %s", wUnlock.Code, wUnlock.Body.String())
+	}
+
 	reqBak := httptest.NewRequest("GET", "/api/settings/backup/db", nil)
 	reqBak.AddCookie(cookie)
 	wBak := httptest.NewRecorder()

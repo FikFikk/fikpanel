@@ -290,11 +290,38 @@ func scanDeveloperCaches() int64 {
 	return total
 }
 
+// isPathFreeOfSymlinks memeriksa setiap komponen path dari root hingga target agar tidak melintasi symlink
+func isPathFreeOfSymlinks(target string) bool {
+	clean := filepath.Clean(target)
+	if !filepath.IsAbs(clean) {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(clean, string(filepath.Separator)), string(filepath.Separator))
+	cur := string(filepath.Separator)
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		cur = filepath.Join(cur, p)
+		lst, err := os.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if lst.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func clearDeveloperCaches() int {
 	cleared := 0
 	for _, d := range developerCacheDirs() {
-		fi, err := os.Stat(d)
-		if err != nil || !fi.IsDir() {
+		if !isPathFreeOfSymlinks(d) {
+			continue
+		}
+		fi, err := os.Lstat(d)
+		if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		entries, err := os.ReadDir(d)
@@ -302,7 +329,17 @@ func clearDeveloperCaches() int {
 			continue
 		}
 		for _, e := range entries {
-			_ = os.RemoveAll(filepath.Join(d, e.Name()))
+			child := filepath.Join(d, e.Name())
+			lst, lerr := os.Lstat(child)
+			if lerr != nil {
+				continue
+			}
+			// Jangan pernah mengikuti symlink direktori: bila symlink cukup hapus tautannya saja
+			if lst.Mode()&os.ModeSymlink != 0 {
+				_ = os.Remove(child)
+				continue
+			}
+			_ = os.RemoveAll(child)
 		}
 		cleared++
 	}
@@ -312,7 +349,7 @@ func clearDeveloperCaches() int {
 func getDirSizeFilesOnly(path string) int64 {
 	var size int64
 	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
+		if err == nil && info.Mode().IsRegular() {
 			size += info.Size()
 		}
 		return nil
@@ -323,7 +360,7 @@ func getDirSizeFilesOnly(path string) int64 {
 func getOldFilesSize(root string, cutoff time.Time) int64 {
 	var size int64
 	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() && info.ModTime().Before(cutoff) {
+		if err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
 			size += info.Size()
 		}
 		return nil
@@ -334,7 +371,14 @@ func getOldFilesSize(root string, cutoff time.Time) int64 {
 func removeOldFiles(root string, cutoff time.Time) int {
 	removed := 0
 	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() && info.ModTime().Before(cutoff) {
+		if err != nil {
+			return nil
+		}
+		// Jangan pernah menghapus symlink atau memasuki direktori symlink saat membersihkan /tmp
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if info.Mode().IsRegular() && info.ModTime().Before(cutoff) && isPathFreeOfSymlinks(path) {
 			if os.Remove(path) == nil {
 				removed++
 			}

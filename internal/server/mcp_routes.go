@@ -22,6 +22,7 @@ import (
 	"fikpanel/internal/store"
 	"fikpanel/internal/waf"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -97,7 +98,7 @@ func (s *Server) initMCPServers() {
 
 	// DisableLocalhostProtection diaktifkan karena /mcp wajib Bearer Token 256-bit
 	// dan sering diakses melalui reverse proxy Nginx lokal (127.0.0.1 -> domain panel).
-	s.mcpHandler = mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+	streamHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		tok, _ := r.Context().Value(mcpTokenCtxKey).(*store.MCPToken)
 		if tok == nil {
 			return nil
@@ -111,6 +112,18 @@ func (s *Server) initMCPServers() {
 		DisableLocalhostProtection: true,
 		MaxRequestBodyBytes:        1 << 20,
 	})
+	// Ikat Mcp-Session-Id ke ID token dan scope aktif via TokenInfo agar sesi tidak dapat dibajak lintas token atau pasca penurunan scope
+	s.mcpHandler = mcpauth.RequireBearerToken(func(_ context.Context, _ string, r *http.Request) (*mcpauth.TokenInfo, error) {
+		tok, _ := r.Context().Value(mcpTokenCtxKey).(*store.MCPToken)
+		if tok == nil {
+			return nil, mcpauth.ErrInvalidToken
+		}
+		return &mcpauth.TokenInfo{
+			UserID:     fmt.Sprintf("mcp-tok:%d:%s", tok.ID, tok.Scope),
+			Scopes:     []string{tok.Scope},
+			Expiration: time.Now().Add(time.Hour),
+		}, nil
+	}, nil)(streamHandler)
 }
 
 func (s *Server) findRegisteredSiteByDomain(ctx context.Context, domain string) (*store.Site, error) {
@@ -132,6 +145,14 @@ func (s *Server) findRegisteredSiteByDomain(ctx context.Context, domain string) 
 
 // readFileTailLines membaca maks N baris terakhir dari file log besar secara hemat RAM (seek 256 KB terakhir)
 func readFileTailLines(path string, maxLines int) (string, int64, error) {
+	lst, err := os.Lstat(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if !lst.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("berkas log bukan berkas reguler yang valid")
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
@@ -141,6 +162,9 @@ func readFileTailLines(path string, maxLines int) (string, int64, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return "", 0, err
+	}
+	if !st.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("berkas log bukan berkas reguler yang valid")
 	}
 	size := st.Size()
 	const maxReadBytes int64 = 256 * 1024
@@ -160,22 +184,58 @@ func readFileTailLines(path string, maxLines int) (string, int64, error) {
 	return strings.TrimSpace(strings.Join(lines, "\n")), size, nil
 }
 
+// isRegularLogInsideRoot memverifikasi berkas bukan symlink dan path nyatanya tetap berada di dalam direktori proyek
+func isRegularLogInsideRoot(realRoot, cand string) bool {
+	lst, err := os.Lstat(cand)
+	if err != nil || !lst.Mode().IsRegular() {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
 // locateSiteAppLog mencari berkas log aplikasi terbaru di dalam proyek situs terdaftar (Laravel/PHP/Node)
 func locateSiteAppLog(projectDir, hintFile string) (string, error) {
 	cleanRoot := filepath.Clean(projectDir)
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		realRoot = cleanRoot
+	}
+	allowedLogDirs := []string{
+		filepath.Join(cleanRoot, "storage", "logs"),
+		filepath.Join(cleanRoot, "logs"),
+	}
+
 	if hintFile != "" {
-		// Tolak path absolut atau traversal keluar dari direktori proyek
+		// Tolak path absolut, traversal, atau berkas di luar direktori log resmi (.log saja)
 		if filepath.IsAbs(hintFile) || strings.Contains(hintFile, "..") {
 			return "", fmt.Errorf("path log relatif tidak valid")
 		}
 		cand := filepath.Clean(filepath.Join(cleanRoot, hintFile))
-		if !strings.HasPrefix(cand, cleanRoot+string(filepath.Separator)) {
-			return "", fmt.Errorf("akses berkas di luar direktori proyek ditolak")
+		if !strings.HasSuffix(strings.ToLower(cand), ".log") {
+			return "", fmt.Errorf("hanya berkas berakhiran .log yang diizinkan")
 		}
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+		inAllowedLogDir := false
+		for _, ld := range allowedLogDirs {
+			if strings.HasPrefix(cand, ld+string(filepath.Separator)) {
+				inAllowedLogDir = true
+				break
+			}
+		}
+		if !inAllowedLogDir {
+			return "", fmt.Errorf("hanya berkas di dalam storage/logs/ atau logs/ yang diizinkan")
+		}
+		if isRegularLogInsideRoot(realRoot, cand) {
 			return cand, nil
 		}
-		return "", fmt.Errorf("berkas log %q tidak ditemukan di %s", hintFile, cleanRoot)
+		return "", fmt.Errorf("berkas log %q tidak ditemukan atau tidak valid di %s", hintFile, cleanRoot)
 	}
 
 	// Prioritas 1: Laravel default storage/logs/laravel.log
@@ -186,13 +246,16 @@ func locateSiteAppLog(projectDir, hintFile string) (string, error) {
 		filepath.Join(cleanRoot, "error.log"),
 	}
 	for _, c := range directCandidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() && st.Size() > 0 {
+		if !isRegularLogInsideRoot(realRoot, c) {
+			continue
+		}
+		if st, err := os.Lstat(c); err == nil && st.Size() > 0 {
 			return c, nil
 		}
 	}
 
 	// Prioritas 2: Berkas *.log terbaru di storage/logs/ (misal laravel-2026-11-24.log daily channel)
-	for _, dir := range []string{filepath.Join(cleanRoot, "storage", "logs"), filepath.Join(cleanRoot, "logs")} {
+	for _, dir := range allowedLogDirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
@@ -206,8 +269,12 @@ func locateSiteAppLog(projectDir, hintFile string) (string, error) {
 			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".log") {
 				continue
 			}
-			if info, err := e.Info(); err == nil {
-				found = append(found, logEntry{path: filepath.Join(dir, e.Name()), mod: info.ModTime()})
+			fullPath := filepath.Join(dir, e.Name())
+			if !isRegularLogInsideRoot(realRoot, fullPath) {
+				continue
+			}
+			if info, err := os.Lstat(fullPath); err == nil {
+				found = append(found, logEntry{path: fullPath, mod: info.ModTime()})
 			}
 		}
 		if len(found) > 0 {
@@ -644,6 +711,10 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 			s.recordMCPAudit(ctx, "list_docker_containers", "docker", false, err.Error())
 			return nil, nil, fmt.Errorf("gagal membaca kontainer Docker: %w", err)
 		}
+		// Sensor nilai rahasia yang mungkin tercantum pada command kontainer (misal --requirepass)
+		for i := range containers {
+			containers[i].Command = ai.RedactSecrets(containers[i].Command)
+		}
 		s.recordMCPAudit(ctx, "list_docker_containers", "docker", true, fmt.Sprintf("Mengembalikan %d kontainer", len(containers)))
 		return mcpJSONResult(map[string]any{"count": len(containers), "containers": containers}), nil, nil
 	})
@@ -784,6 +855,10 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 			s.recordMCPAudit(ctx, "list_cron_jobs", "cron", false, err.Error())
 			return nil, nil, err
 		}
+		// Sensor token/sandi yang mungkin disisipkan pada baris perintah cron sebelum dikirim ke klien MCP
+		for i := range jobs {
+			jobs[i].Command = ai.RedactSecrets(jobs[i].Command)
+		}
 		s.recordMCPAudit(ctx, "list_cron_jobs", "cron", true, fmt.Sprintf("Mengembalikan %d cron job", len(jobs)))
 		return mcpJSONResult(map[string]any{"count": len(jobs), "jobs": jobs}), nil, nil
 	})
@@ -841,38 +916,42 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 		if branch == "" || branch == "HEAD" {
 			branch = "main"
 		}
+		if !isSafeGitBranch(branch) {
+			s.recordMCPAudit(ctx, "git_pull_site", site.Domain, false, "nama branch tidak valid")
+			return nil, nil, fmt.Errorf("nama branch %q tidak valid", branch)
+		}
 
 		pullCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 
-		s.syncGitGlobalCredentials(pullCtx, projectDir)
 		token, _ := s.store.GetSetting(pullCtx, "github_token")
-		origRemoteBytes, _ := exec.CommandContext(pullCtx, "git", "-C", projectDir, "remote", "get-url", "origin").Output()
+		origRemoteCmd := exec.CommandContext(pullCtx, "git", "-C", projectDir, "remote", "get-url", "origin")
+		configureSiteCmdAsWebUser(origRemoteCmd)
+		origRemoteBytes, _ := origRemoteCmd.Output()
 		cleanRemoteURL := strings.TrimSpace(string(origRemoteBytes))
 		if strings.Contains(cleanRemoteURL, "@github.com/") {
 			if u, uErr := url.Parse(cleanRemoteURL); uErr == nil {
 				u.User = nil
 				cleanRemoteURL = u.String()
+				cleanCmd := exec.CommandContext(pullCtx, "git", "-C", projectDir, "remote", "set-url", "origin", cleanRemoteURL)
+				configureSiteCmdAsWebUser(cleanCmd)
+				_ = cleanCmd.Run()
 			}
-		}
-		if token != "" && strings.HasPrefix(cleanRemoteURL, "https://github.com/") {
-			authURL := strings.Replace(cleanRemoteURL, "https://github.com/", "https://x-access-token:"+token+"@github.com/", 1)
-			_ = exec.CommandContext(pullCtx, "git", "-C", projectDir, "remote", "set-url", "origin", authURL).Run()
-			defer func() {
-				_ = exec.CommandContext(context.Background(), "git", "-C", projectDir, "remote", "set-url", "origin", cleanRemoteURL).Run()
-			}()
 		}
 
 		envPath := filepath.Join(projectDir, ".env")
-		envBackup, envErr := os.ReadFile(envPath)
+		envBackup, envErr := readRegularFileNoSymlink(envPath, 2*1024*1024)
 
 		execEnv := append(os.Environ(),
 			"GIT_TERMINAL_PROMPT=0",
 			"GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new",
-			"COMPOSER_ALLOW_SUPERUSER=1",
-			"HOME=/root",
+			"HOME=/var/www",
 		)
-		_ = exec.CommandContext(pullCtx, "git", "-C", projectDir, "config", "core.fileMode", "false").Run()
+		gitEnv := execEnv
+		if token != "" && strings.HasPrefix(cleanRemoteURL, "https://github.com/") {
+			// Teruskan PAT melalui header Git sementara di environment tanpa pernah menulis token ke .git/config
+			gitEnv = buildGitAuthEnv(execEnv, token)
+		}
 
 		var logBuf strings.Builder
 		appendStep := func(title, out string) {
@@ -883,11 +962,18 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 			logBuf.WriteString("==> " + title + "\n" + ai.RedactSecrets(clean) + "\n\n")
 		}
 
-		pullCmd := exec.CommandContext(pullCtx, "git", "-C", projectDir, "-c", "core.fileMode=false", "pull", "origin", branch)
-		pullCmd.Env = execEnv
+		// Jalankan git pull sebagai www-data dengan hooks & fsmonitor dimatikan agar repo tak bisa mengeksekusi kode arbitrer
+		pullCmd := exec.CommandContext(pullCtx, "git", "-C", projectDir,
+			"-c", "core.fileMode=false",
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.fsmonitor=false",
+			"pull", "origin", branch,
+		)
+		pullCmd.Env = gitEnv
+		configureSiteCmdAsWebUser(pullCmd)
 		pullOut, pullErr := pullCmd.CombinedOutput()
 		if envErr == nil && len(envBackup) > 0 {
-			_ = os.WriteFile(envPath, envBackup, 0o644)
+			_ = writeFileAtomicNoSymlink(envPath, envBackup, 0o640)
 		}
 		if pullErr != nil {
 			cleanErr := ai.RedactSecrets(strings.TrimSpace(string(pullOut)))
@@ -906,6 +992,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 				cCmd := exec.CommandContext(pullCtx, "composer", "install", "--no-interaction", "--prefer-dist", "--optimize-autoloader")
 				cCmd.Dir = projectDir
 				cCmd.Env = execEnv
+				configureSiteCmdAsWebUser(cCmd)
 				cOut, _ := cCmd.CombinedOutput()
 				appendStep("composer install", string(cOut))
 			}
@@ -914,6 +1001,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 					mCmd := exec.CommandContext(pullCtx, "php", "artisan", "migrate", "--force")
 					mCmd.Dir = projectDir
 					mCmd.Env = execEnv
+					configureSiteCmdAsWebUser(mCmd)
 					mOut, _ := mCmd.CombinedOutput()
 					appendStep("php artisan migrate --force", string(mOut))
 				}
@@ -922,14 +1010,15 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 					oCmd := exec.CommandContext(pullCtx, "php", "artisan", "optimize:clear")
 					oCmd.Dir = projectDir
 					oCmd.Env = execEnv
+					configureSiteCmdAsWebUser(oCmd)
 					oOut, _ := oCmd.CombinedOutput()
 					appendStep("php artisan optimize:clear", string(oOut))
 				}
 			}
-			_ = exec.CommandContext(pullCtx, "chown", "-R", "www-data:www-data", projectDir).Run()
+			_ = exec.CommandContext(pullCtx, "chown", "-R", "-h", "www-data:www-data", projectDir).Run()
 			for _, sub := range []string{"storage", "bootstrap/cache"} {
 				subPath := filepath.Join(projectDir, sub)
-				if _, statErr := os.Stat(subPath); statErr == nil {
+				if st, statErr := os.Lstat(subPath); statErr == nil && st.IsDir() {
 					_ = exec.CommandContext(pullCtx, "chmod", "-R", "775", subPath).Run()
 				}
 			}
@@ -1010,16 +1099,35 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 		if action != "reload" && action != "start" {
 			action = "restart"
 		}
-		if err := s.pm2.Action(ctx, proc, action, strings.TrimSpace(args.User)); err != nil {
-			s.recordMCPAudit(ctx, "restart_pm2_process", proc, false, err.Error())
-			return nil, nil, fmt.Errorf("gagal %s proses PM2 %s: %w", action, proc, err)
+		// Verifikasi proses PM2 terhadap daftar proses aktif agar caller tidak bisa menyuntikkan path script atau user arbitrer
+		procs, listErr := s.pm2.ListProcesses(ctx)
+		if listErr != nil {
+			s.recordMCPAudit(ctx, "restart_pm2_process", proc, false, listErr.Error())
+			return nil, nil, fmt.Errorf("gagal memeriksa daftar proses PM2: %w", listErr)
 		}
-		s.recordMCPAudit(ctx, "restart_pm2_process", proc, true, "PM2 "+action+" berhasil via MCP")
+		var matchedUser, matchedID, matchedName string
+		for _, p := range procs {
+			if p.Name == proc || strconv.Itoa(p.ID) == proc {
+				matchedUser = p.User
+				matchedID = strconv.Itoa(p.ID)
+				matchedName = p.Name
+				break
+			}
+		}
+		if matchedID == "" {
+			s.recordMCPAudit(ctx, "restart_pm2_process", proc, false, "proses PM2 tidak ditemukan")
+			return nil, nil, fmt.Errorf("proses PM2 %q tidak terdaftar pada daftar proses aktif", proc)
+		}
+		if err := s.pm2.Action(ctx, matchedID, action, matchedUser); err != nil {
+			s.recordMCPAudit(ctx, "restart_pm2_process", matchedName, false, err.Error())
+			return nil, nil, fmt.Errorf("gagal %s proses PM2 %s: %w", action, matchedName, err)
+		}
+		s.recordMCPAudit(ctx, "restart_pm2_process", matchedName, true, "PM2 "+action+" berhasil via MCP")
 		return mcpJSONResult(map[string]any{
 			"ok":      true,
-			"process": proc,
+			"process": matchedName,
 			"action":  action,
-			"message": fmt.Sprintf("Proses PM2 %s berhasil di-%s", proc, action),
+			"message": fmt.Sprintf("Proses PM2 %s berhasil di-%s", matchedName, action),
 		}), nil, nil
 	})
 
@@ -1215,7 +1323,9 @@ func (s *Server) recordMCPAudit(ctx context.Context, toolName, target string, ok
 	if tok != nil {
 		_ = s.store.TouchMCPToken(ctx, tok.ID, ip)
 		uid := tok.UserID
-		_ = s.store.RecordAudit(ctx, "mcp:"+tok.Name, "mcp."+toolName, target, ok, detail, &uid)
+		// Gunakan actor "ai" sesuai constraint CHECK SQLite agar log audit MCP selalu tersimpan
+		prefixedDetail := fmt.Sprintf("[mcp:%s] %s", tok.Name, strings.TrimSpace(detail))
+		_ = s.store.RecordAudit(ctx, "ai", "mcp."+toolName, target, ok, prefixedDetail, &uid)
 	}
 }
 
@@ -1234,7 +1344,8 @@ func extractMCPBearerToken(r *http.Request) string {
 // handleMCP menangani endpoint publik /mcp (Streamable HTTP) dengan autentikasi Bearer Token 256-bit
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	ip := getIP(r)
-	if !s.limiter.Allow(ip) {
+	// Gunakan rate limiter terpisah khusus MCP agar kegagalan auth MCP tidak mengunci login admin panel
+	if !s.mcpLimiter.Allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{
 			"error": "terlalu banyak percobaan autentikasi MCP gagal; coba lagi nanti",
 		})
@@ -1252,14 +1363,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	tok, err := s.store.VerifyMCPToken(r.Context(), rawToken)
 	if err != nil {
-		s.limiter.RecordFailure(ip)
+		s.mcpLimiter.RecordFailure(ip)
 		w.Header().Set("WWW-Authenticate", `Bearer realm="FikPanel MCP", error="invalid_token"`)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
 			"error": "token MCP tidak valid atau telah dinonaktifkan",
 		})
 		return
 	}
-	s.limiter.Reset(ip)
+	s.mcpLimiter.Reset(ip)
 
 	// Nonaktifkan WriteTimeout global (180s) khusus aliran SSE jangka panjang GET /mcp
 	if r.Method == http.MethodGet {
@@ -1269,7 +1380,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	ctx := context.WithValue(r.Context(), mcpTokenCtxKey, tok)
 	ctx = context.WithValue(ctx, mcpIPCtxKey, ip)
-	s.mcpHandler.ServeHTTP(w, r.WithContext(ctx))
+	req := r.Clone(ctx)
+	// Pastikan header Authorization Bearer selalu terisi untuk RequireBearerToken SDK termasuk saat memakai X-API-Key
+	if req.Header.Get("Authorization") == "" {
+		req.Header.Set("Authorization", "Bearer "+rawToken)
+	}
+	s.mcpHandler.ServeHTTP(w, req)
 }
 
 // ═══ HTTP Handlers Manajemen Token MCP (Terautentikasi Panel) ═══

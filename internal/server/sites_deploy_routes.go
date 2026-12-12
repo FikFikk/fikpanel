@@ -26,9 +26,10 @@ import (
 )
 
 var (
-	siteDeployLocks   sync.Map // map[int64]*sync.Mutex untuk mencegah deploy tumpang-tindih pada situs yang sama
-	gitCommitHashRe   = regexp.MustCompile(`^[0-9a-fA-F]{6,40}$`)
-	laravelDefaultCmd = "composer install --no-interaction --prefer-dist --optimize-autoloader && php artisan key:generate --force && php artisan migrate --force"
+	siteDeployLocks     sync.Map // map[int64]*sync.Mutex untuk mencegah deploy tumpang-tindih pada situs yang sama
+	siteWebhookInflight sync.Map // map[int64]bool untuk menggabungkan burst webhook serentak pada situs yang sama
+	gitCommitHashRe     = regexp.MustCompile(`^[0-9a-fA-F]{6,40}$`)
+	laravelDefaultCmd   = "composer install --no-interaction --prefer-dist --optimize-autoloader && php artisan key:generate --force && php artisan migrate --force"
 )
 
 // getSiteDeployLock mengembalikan mutex eksklusif per ID situs agar proses deploy tidak berjalan paralel di direktori yang sama
@@ -139,28 +140,27 @@ type siteDeployResult struct {
 	HealthSummary   string
 }
 
-// runLaravelProductionOptimize membersihkan cache lama lalu membangun cache produksi Laravel & Filament (v3/v4)
+// runLaravelProductionOptimize membersihkan cache lama lalu membangun cache produksi Laravel & Filament (v3/v4) sebagai www-data
 func runLaravelProductionOptimize(ctx context.Context, projectDir, phpBin string, execEnv []string, autoOptimize bool, appendLog func(string, string)) {
-	optClear := exec.CommandContext(ctx, phpBin, "artisan", "optimize:clear")
-	optClear.Dir = projectDir
-	optClear.Env = execEnv
-	outClear, _ := optClear.CombinedOutput()
+	runArtisan := func(args ...string) ([]byte, error) {
+		c := exec.CommandContext(ctx, phpBin, append([]string{"artisan"}, args...)...)
+		c.Dir = projectDir
+		c.Env = execEnv
+		configureSiteCmdAsWebUser(c)
+		return c.CombinedOutput()
+	}
+
+	outClear, _ := runArtisan("optimize:clear")
 	appendLog(phpBin+" artisan optimize:clear", string(outClear))
 
 	// Pastikan symlink storage tersedia
-	linkCmd := exec.CommandContext(ctx, phpBin, "artisan", "storage:link", "--force")
-	linkCmd.Dir = projectDir
-	linkCmd.Env = execEnv
-	_, _ = linkCmd.CombinedOutput()
+	_, _ = runArtisan("storage:link", "--force")
 
 	isFilament := false
-	if compBytes, err := os.ReadFile(filepath.Join(projectDir, "composer.json")); err == nil &&
+	if compBytes, err := readRegularFileNoSymlink(filepath.Join(projectDir, "composer.json"), 2*1024*1024); err == nil &&
 		strings.Contains(strings.ToLower(string(compBytes)), "filament/filament") {
 		isFilament = true
-		assetsCmd := exec.CommandContext(ctx, phpBin, "artisan", "filament:assets")
-		assetsCmd.Dir = projectDir
-		assetsCmd.Env = execEnv
-		assetsOut, _ := assetsCmd.CombinedOutput()
+		assetsOut, _ := runArtisan("filament:assets")
 		if strings.TrimSpace(string(assetsOut)) != "" {
 			appendLog(phpBin+" artisan filament:assets", string(assetsOut))
 		}
@@ -168,20 +168,11 @@ func runLaravelProductionOptimize(ctx context.Context, projectDir, phpBin string
 
 	if autoOptimize {
 		// Bangun cache config, route, events, dan view Laravel untuk performa tinggi di ARM64
-		optCmd := exec.CommandContext(ctx, phpBin, "artisan", "optimize")
-		optCmd.Dir = projectDir
-		optCmd.Env = execEnv
-		optOut, optErr := optCmd.CombinedOutput()
+		optOut, optErr := runArtisan("optimize")
 		if optErr != nil {
 			// Fallback aman: bila route mengandung closure, tetap cache config & view
-			cfgCmd := exec.CommandContext(ctx, phpBin, "artisan", "config:cache")
-			cfgCmd.Dir = projectDir
-			cfgCmd.Env = execEnv
-			cfgOut, _ := cfgCmd.CombinedOutput()
-			viewCmd := exec.CommandContext(ctx, phpBin, "artisan", "view:cache")
-			viewCmd.Dir = projectDir
-			viewCmd.Env = execEnv
-			viewOut, _ := viewCmd.CombinedOutput()
+			cfgOut, _ := runArtisan("config:cache")
+			viewOut, _ := runArtisan("view:cache")
 			appendLog("php artisan optimize (fallback config+view cache)", string(optOut)+"\n"+string(cfgOut)+"\n"+string(viewOut))
 		} else {
 			appendLog(phpBin+" artisan optimize", string(optOut))
@@ -189,10 +180,7 @@ func runLaravelProductionOptimize(ctx context.Context, projectDir, phpBin string
 
 		// Cache komponen Blade & ikon SVG Filament (percepatan 2-5x pada server RAM kecil)
 		if isFilament {
-			filOpt := exec.CommandContext(ctx, phpBin, "artisan", "filament:optimize")
-			filOpt.Dir = projectDir
-			filOpt.Env = execEnv
-			filOut, _ := filOpt.CombinedOutput()
+			filOut, _ := runArtisan("filament:optimize")
 			if strings.TrimSpace(string(filOut)) != "" {
 				appendLog(phpBin+" artisan filament:optimize", string(filOut))
 			}
@@ -200,19 +188,19 @@ func runLaravelProductionOptimize(ctx context.Context, projectDir, phpBin string
 	}
 }
 
-// fixSiteWebPermissions merapikan kepemilikan www-data, izin ketat .env (0640), dan izin tulis storage/cache
+// fixSiteWebPermissions merapikan kepemilikan www-data tanpa mengikuti symlink, izin ketat .env (0640), dan izin tulis storage/cache
 func fixSiteWebPermissions(ctx context.Context, projectDir string, site *store.Site) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	_ = exec.CommandContext(ctx, "chown", "-R", "www-data:www-data", projectDir).Run()
+	_ = exec.CommandContext(ctx, "chown", "-R", "-h", "www-data:www-data", projectDir).Run()
 	envPath := filepath.Join(projectDir, ".env")
-	if _, err := os.Stat(envPath); err == nil {
+	if st, err := os.Lstat(envPath); err == nil && st.Mode().IsRegular() {
 		_ = os.Chmod(envPath, 0o640)
 	}
 	for _, writableSub := range []string{"storage", "bootstrap/cache"} {
 		subPath := filepath.Join(projectDir, writableSub)
-		if _, err := os.Stat(subPath); err == nil {
+		if st, err := os.Lstat(subPath); err == nil && st.IsDir() {
 			_ = exec.CommandContext(ctx, "chmod", "-R", "775", subPath).Run()
 		}
 	}
@@ -236,37 +224,36 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 	if branch == "" || branch == "HEAD" {
 		branch = "main"
 	}
+	if !isSafeGitBranch(branch) {
+		return nil, fmt.Errorf("nama branch Git %q tidak valid", branch)
+	}
 
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	// Pastikan safe.directory dan credential helper aktif
-	s.syncGitGlobalCredentials(dctx, projectDir)
-
 	token, _ := s.store.GetSetting(dctx, "github_token")
-	origRemoteBytes, _ := exec.CommandContext(dctx, "git", "-C", projectDir, "remote", "get-url", "origin").Output()
+	origRemoteCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "remote", "get-url", "origin")
+	configureSiteCmdAsWebUser(origRemoteCmd)
+	origRemoteBytes, _ := origRemoteCmd.Output()
 	origRemoteURL := strings.TrimSpace(string(origRemoteBytes))
 	cleanRemoteURL := origRemoteURL
 	if strings.Contains(cleanRemoteURL, "@github.com/") {
 		if u, err := url.Parse(cleanRemoteURL); err == nil {
 			u.User = nil
 			cleanRemoteURL = u.String()
+			// Hapus kredensial lama yang sempat tersimpan di .git/config
+			cleanCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "remote", "set-url", "origin", cleanRemoteURL)
+			configureSiteCmdAsWebUser(cleanCmd)
+			_ = cleanCmd.Run()
 		}
 	}
-	if token != "" && strings.HasPrefix(cleanRemoteURL, "https://github.com/") {
-		authRemoteURL := strings.Replace(cleanRemoteURL, "https://github.com/", "https://x-access-token:"+token+"@github.com/", 1)
-		_ = exec.CommandContext(dctx, "git", "-C", projectDir, "remote", "set-url", "origin", authRemoteURL).Run()
-		defer func() {
-			_ = exec.CommandContext(context.Background(), "git", "-C", projectDir, "remote", "set-url", "origin", cleanRemoteURL).Run()
-		}()
-	}
 
-	// Cadangkan .env lokal di memori agar tidak tertimpa/hilang selama pull atau rollback
+	// Cadangkan .env lokal di memori secara aman (anti symlink) agar tidak tertimpa/hilang selama pull atau rollback
 	envPath := filepath.Join(projectDir, ".env")
-	envBackup, envErr := os.ReadFile(envPath)
+	envBackup, envErr := readRegularFileNoSymlink(envPath, 2*1024*1024)
 	restoreEnv := func() {
 		if envErr == nil && len(envBackup) > 0 {
-			_ = os.WriteFile(envPath, envBackup, 0o640)
+			_ = writeFileAtomicNoSymlink(envPath, envBackup, 0o640)
 		}
 	}
 
@@ -284,11 +271,14 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		}
 	}
 
-	_ = exec.CommandContext(dctx, "git", "-C", projectDir, "config", "core.fileMode", "false").Run()
-
 	phpBin := resolvePHPBinary(site.PHPVersion)
 	compPrefix := resolveComposerCommand(phpBin)
 	execEnv := fullRuntimeExecEnv()
+	gitEnv := execEnv
+	if token != "" && strings.HasPrefix(cleanRemoteURL, "https://github.com/") {
+		// Gunakan konfigurasi header ephemeral via environment (tidak pernah menyimpan PAT ke disk/.git/config)
+		gitEnv = buildGitAuthEnv(execEnv, token)
+	}
 
 	_, hasArtisanErr := os.Stat(filepath.Join(projectDir, "artisan"))
 	hasArtisan := hasArtisanErr == nil
@@ -299,6 +289,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		downCmd := exec.CommandContext(dctx, phpBin, "artisan", "down", "--retry=15")
 		downCmd.Dir = projectDir
 		downCmd.Env = execEnv
+		configureSiteCmdAsWebUser(downCmd)
 		if out, err := downCmd.CombinedOutput(); err == nil {
 			inMaintenance = true
 			appendStepLog(phpBin+" artisan down --retry=15", string(out))
@@ -311,6 +302,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 			upCmd := exec.CommandContext(upCtx, phpBin, "artisan", "up")
 			upCmd.Dir = projectDir
 			upCmd.Env = execEnv
+			configureSiteCmdAsWebUser(upCmd)
 			_ = upCmd.Run()
 		}
 	}()
@@ -335,13 +327,15 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 	}
 
 	if opts.RollbackCommit != "" {
-		// Mode 1-Klik Rollback ke commit tertentu
-		fetchCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "fetch", "origin", branch)
-		fetchCmd.Env = execEnv
+		// Mode 1-Klik Rollback ke commit tertentu sebagai www-data dengan hooks & fsmonitor dimatikan
+		fetchCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "origin", branch)
+		fetchCmd.Env = gitEnv
+		configureSiteCmdAsWebUser(fetchCmd)
 		_, _ = fetchCmd.CombinedOutput()
 
-		resetCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "reset", "--hard", opts.RollbackCommit)
-		resetCmd.Env = execEnv
+		resetCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "reset", "--hard", opts.RollbackCommit)
+		resetCmd.Env = gitEnv
+		configureSiteCmdAsWebUser(resetCmd)
 		resetOut, resetErr := resetCmd.CombinedOutput()
 		restoreEnv()
 		if resetErr != nil {
@@ -360,6 +354,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 				cCmd := exec.CommandContext(dctx, "sh", "-c", compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader || "+compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-reqs")
 				cCmd.Dir = projectDir
 				cCmd.Env = execEnv
+				configureSiteCmdAsWebUser(cCmd)
 				cOut, _ := cCmd.CombinedOutput()
 				appendStepLog(compPrefix+" install", string(cOut))
 			}
@@ -369,6 +364,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 				qCmd := exec.CommandContext(dctx, phpBin, "artisan", "queue:restart")
 				qCmd.Dir = projectDir
 				qCmd.Env = execEnv
+				configureSiteCmdAsWebUser(qCmd)
 				_, _ = qCmd.CombinedOutput()
 			} else if site.Kind == "node" || site.Kind == "go" || site.Kind == "python" || site.Kind == "static" {
 				s.buildAndStartNonPHPProject(dctx, site, projectDir, execEnv, appendStepLog)
@@ -376,10 +372,11 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 			fixSiteWebPermissions(dctx, projectDir, site)
 		}
 	} else if opts.CustomCommand != "" && runtime.GOOS != "windows" {
-		// Mode perintah kustom dari modal Git Pull
+		// Mode perintah kustom dari modal Git Pull — dijalankan sebagai www-data untuk mengisolasi privilege
 		shCmd := exec.CommandContext(dctx, "bash", "-c", opts.CustomCommand)
 		shCmd.Dir = projectDir
-		shCmd.Env = execEnv
+		shCmd.Env = gitEnv
+		configureSiteCmdAsWebUser(shCmd)
 		shOut, shErr := shCmd.CombinedOutput()
 		restoreEnv()
 		if shErr != nil {
@@ -397,9 +394,10 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		}
 		fixSiteWebPermissions(dctx, projectDir, site)
 	} else {
-		// Mode standar anti-konflik: git fetch + reset --hard origin/<branch> (kebal konflik berkas policy hasil sanitasi) dengan .env selalu dipulihkan
-		fetchCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "fetch", "origin", branch)
-		fetchCmd.Env = execEnv
+		// Mode standar anti-konflik sebagai www-data: git fetch + reset --hard origin/<branch> tanpa hooks/fsmonitor
+		fetchCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "origin", branch)
+		fetchCmd.Env = gitEnv
+		configureSiteCmdAsWebUser(fetchCmd)
 		fetchOut, fetchErr := fetchCmd.CombinedOutput()
 		if fetchErr != nil {
 			restoreEnv()
@@ -411,8 +409,9 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 			recordHistory("failed", oldCommit, "", err)
 			return nil, err
 		}
-		resetCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.fileMode=false", "reset", "--hard", "origin/"+branch)
-		resetCmd.Env = execEnv
+		resetCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.fileMode=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "reset", "--hard", "origin/"+branch)
+		resetCmd.Env = gitEnv
+		configureSiteCmdAsWebUser(resetCmd)
 		resetOut, resetErr := resetCmd.CombinedOutput()
 		restoreEnv()
 		if resetErr != nil {
@@ -435,11 +434,13 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 				compCmd := exec.CommandContext(dctx, "sh", "-c", compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader")
 				compCmd.Dir = projectDir
 				compCmd.Env = execEnv
+				configureSiteCmdAsWebUser(compCmd)
 				compOut, err := compCmd.CombinedOutput()
 				if err != nil {
 					compCmd2 := exec.CommandContext(dctx, "sh", "-c", compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-reqs")
 					compCmd2.Dir = projectDir
 					compCmd2.Env = execEnv
+					configureSiteCmdAsWebUser(compCmd2)
 					compOut2, _ := compCmd2.CombinedOutput()
 					appendStepLog(compPrefix+" install (--ignore-platform-reqs)", string(compOut)+"\n"+string(compOut2))
 				} else {
@@ -453,14 +454,17 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 					npmCmd := exec.CommandContext(dctx, "sh", "-c", npmScript)
 					npmCmd.Dir = projectDir
 					npmCmd.Env = execEnv
+					configureSiteCmdAsWebUser(npmCmd)
 					npmOut, _ := npmCmd.CombinedOutput()
-					appendStepLog("npm build (aset Laravel/Filament berubah)", string(npmOut))
+					appendLog := appendStepLog
+					appendLog("npm build (aset Laravel/Filament berubah)", string(npmOut))
 				}
 
 				if opts.RunMigrate {
 					migCmd := exec.CommandContext(dctx, phpBin, "artisan", "migrate", "--force")
 					migCmd.Dir = projectDir
 					migCmd.Env = execEnv
+					configureSiteCmdAsWebUser(migCmd)
 					migOut, _ := migCmd.CombinedOutput()
 					appendStepLog(phpBin+" artisan migrate --force", string(migOut))
 				}
@@ -475,6 +479,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 				qCmd := exec.CommandContext(dctx, phpBin, "artisan", "queue:restart")
 				qCmd.Dir = projectDir
 				qCmd.Env = execEnv
+				configureSiteCmdAsWebUser(qCmd)
 				if qOut, qErr := qCmd.CombinedOutput(); qErr == nil && strings.TrimSpace(string(qOut)) != "" {
 					appendStepLog(phpBin+" artisan queue:restart", string(qOut))
 				}
@@ -491,6 +496,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		upCmd := exec.CommandContext(dctx, phpBin, "artisan", "up")
 		upCmd.Dir = projectDir
 		upCmd.Env = execEnv
+		configureSiteCmdAsWebUser(upCmd)
 		upOut, _ := upCmd.CombinedOutput()
 		inMaintenance = false
 		appendStepLog(phpBin+" artisan up", string(upOut))
@@ -535,13 +541,9 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 
 // buildPublicWebhookURL menyusun URL webhook lengkap sesuai origin panel yang sedang diakses admin
 func buildPublicWebhookURL(r *http.Request, siteID int64, secret string) string {
-	scheme := "https"
-	if r.TLS == nil {
-		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-			scheme = proto
-		} else {
-			scheme = "http"
-		}
+	scheme := "http"
+	if isHTTPSRequest(r) {
+		scheme = "https"
 	}
 	host := r.Host
 	if host == "" {
@@ -762,34 +764,33 @@ func (s *Server) handleSiteDeployRollback(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// handleGitWebhookDeploy menerima trigger Push-to-Deploy dari GitHub / GitLab dengan verifikasi secret 256-bit & HMAC-SHA256
+// handleGitWebhookDeploy menerima trigger Push-to-Deploy dari GitHub / GitLab dengan verifikasi secret 256-bit, rate-limit, dan coalescing
 func (s *Server) handleGitWebhookDeploy(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ID situs tidak valid"})
+	ip := getIP(r)
+	if !s.mcpLimiter.Allow(ip) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "terlalu banyak percobaan webhook"})
 		return
 	}
+
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	secret := strings.TrimSpace(r.PathValue("secret"))
-	if secret == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "secret webhook kosong"})
+	if err != nil || id <= 0 || secret == "" {
+		s.mcpLimiter.RecordFailure(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "webhook tidak sah"})
 		return
 	}
 
 	site, err := s.store.GetSite(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "situs tidak ditemukan"})
+		s.mcpLimiter.RecordFailure(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "webhook tidak sah"})
 		return
 	}
 
 	cfg, err := s.store.GetOrInitSiteDeployConfig(r.Context(), id)
-	if err != nil || !cfg.WebhookEnabled {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "webhook auto-deploy belum diaktifkan untuk situs ini"})
-		return
-	}
-
-	// Bandingkan secret URL secara constant-time untuk mencegah timing attack
-	if subtle.ConstantTimeCompare([]byte(secret), []byte(cfg.WebhookSecret)) != 1 {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "secret webhook tidak valid"})
+	if err != nil || !cfg.WebhookEnabled || subtle.ConstantTimeCompare([]byte(secret), []byte(cfg.WebhookSecret)) != 1 {
+		s.mcpLimiter.RecordFailure(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "webhook tidak sah"})
 		return
 	}
 
@@ -805,17 +806,20 @@ func (s *Server) handleGitWebhookDeploy(w http.ResponseWriter, r *http.Request) 
 		_, _ = mac.Write(bodyBytes)
 		expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 		if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "tanda tangan HMAC X-Hub-Signature-256 tidak valid"})
+			s.mcpLimiter.RecordFailure(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "webhook tidak sah"})
 			return
 		}
 	}
 	// Verifikasi token jika GitLab mengirimkan X-Gitlab-Token
 	if glTok := strings.TrimSpace(r.Header.Get("X-Gitlab-Token")); glTok != "" {
 		if subtle.ConstantTimeCompare([]byte(glTok), []byte(cfg.WebhookSecret)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "header X-Gitlab-Token tidak valid"})
+			s.mcpLimiter.RecordFailure(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "webhook tidak sah"})
 			return
 		}
 	}
+	s.mcpLimiter.Reset(ip)
 
 	// Tangani event ping dari GitHub saat pertama kali mendaftarkan webhook
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-GitHub-Event")), "ping") {
@@ -854,10 +858,22 @@ func (s *Server) handleGitWebhookDeploy(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	// Cegah penumpukan goroutine saat burst webhook untuk situs yang sama
+	if _, alreadyQueued := siteWebhookInflight.LoadOrStore(site.ID, true); alreadyQueued {
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
+			"ok":      true,
+			"queued":  false,
+			"domain":  site.Domain,
+			"message": "Deploy webhook untuk situs ini sedang berjalan; trigger duplikat digabungkan",
+		})
+		return
+	}
+
 	// Eksekusi deploy di latar belakang agar HTTP webhook GitHub tidak timeout > 10 detik
 	siteCopy := *site
 	cfgCopy := *cfg
 	go func() {
+		defer siteWebhookInflight.Delete(siteCopy.ID)
 		bg := s.bgCtx
 		if bg == nil {
 			bg = context.Background()
@@ -872,10 +888,10 @@ func (s *Server) handleGitWebhookDeploy(w http.ResponseWriter, r *http.Request) 
 			RebuildAssets:   cfgCopy.RebuildAssets,
 		})
 		if dErr != nil {
-			_ = s.store.RecordAudit(bg, "webhook", "site.deploy.webhook", siteCopy.Domain, false, dErr.Error(), nil)
+			_ = s.store.RecordAudit(bg, "system", "site.deploy.webhook", siteCopy.Domain, false, "[webhook] "+dErr.Error(), nil)
 		} else {
-			_ = s.store.RecordAudit(bg, "webhook", "site.deploy.webhook", siteCopy.Domain, true,
-				fmt.Sprintf("branch=%s commit=%s->%s (%dms)", res.Branch, res.OldCommit, res.NewCommit, res.DurationMs), nil)
+			_ = s.store.RecordAudit(bg, "system", "site.deploy.webhook", siteCopy.Domain, true,
+				fmt.Sprintf("[webhook] branch=%s commit=%s->%s (%dms)", res.Branch, res.OldCommit, res.NewCommit, res.DurationMs), nil)
 		}
 	}()
 
@@ -917,7 +933,8 @@ func (s *Server) handleToggleLaravelScheduler(w http.ResponseWriter, r *http.Req
 	existing := s.findSiteLaravelSchedulerCron(r.Context(), site.Domain)
 	if req.Enabled {
 		phpBin := resolvePHPBinary(site.PHPVersion)
-		cmd := fmt.Sprintf("cd %q && %s artisan schedule:run >> /dev/null 2>&1", projectDir, phpBin)
+		// Jalankan Laravel Scheduler sebagai www-data (bukan root) demi prinsip least privilege
+		cmd := fmt.Sprintf("runuser -u www-data -- %s %q schedule:run >> /dev/null 2>&1", phpBin, filepath.Join(projectDir, "artisan"))
 		if existing != nil {
 			existing.Command = cmd
 			existing.Enabled = true

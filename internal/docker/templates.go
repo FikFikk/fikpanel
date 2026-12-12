@@ -2,10 +2,25 @@ package docker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// randomTemplatePassword membangkitkan kata sandi acak kriptografis 16-byte untuk template One-Click
+func randomTemplatePassword() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return "Fik_" + hex.EncodeToString(b)
+}
+
+// quoteYAMLString mengutip nilai string YAML secara aman agar karakter khusus tidak memecah struktur Compose
+func quoteYAMLString(s string) string {
+	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", "", "\n", "").Replace(s)
+	return `"` + esc + `"`
+}
 
 // GetTemplates menyajikan katalog 15 aplikasi Docker One-Click siap pakai dengan kontrak penuh
 func (m *Manager) GetTemplates() []OneClickTemplate {
@@ -128,7 +143,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			Icon:           "ri-hard-drive-2-line",
 			Image:          "minio/minio:latest",
 			DefaultPort:    9001,
-			DefaultPorts:   []string{"9000:9000", "9001:9001"},
+			DefaultPorts:   []string{"127.0.0.1:9000:9000", "127.0.0.1:9001:9001"},
 			DefaultVolumes: []string{"./minio_data:/data"},
 			VolumeMount:    "/data",
 			DefaultEnv: map[string]string{
@@ -145,8 +160,8 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
     restart: unless-stopped
     command: server /data --console-address ":9001"
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: MinioStrongPass2026!
@@ -162,7 +177,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			Icon:           "ri-ship-2-line",
 			Image:          "portainer/portainer-ce:latest",
 			DefaultPort:    9443,
-			DefaultPorts:   []string{"9443:9443"},
+			DefaultPorts:   []string{"127.0.0.1:9443:9443"},
 			DefaultVolumes: []string{"/var/run/docker.sock:/var/run/docker.sock", "./portainer_data:/data"},
 			VolumeMount:    "/data",
 			DefaultEnv:     map[string]string{},
@@ -172,7 +187,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
     image: portainer/portainer-ce:latest
     restart: unless-stopped
     ports:
-      - "9443:9443"
+      - "127.0.0.1:9443:9443"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./portainer_data:/data
@@ -222,10 +237,10 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			DefaultVolumes: []string{"./vw_data:/data"},
 			VolumeMount:    "/data",
 			DefaultEnv: map[string]string{
-				"SIGNUPS_ALLOWED": "true",
+				"SIGNUPS_ALLOWED": "false",
 			},
 			EnvParams: []OneClickEnvParam{
-				{Key: "SIGNUPS_ALLOWED", Label: "Izinkan Registrasi Baru (true/false)", Default: "true", Type: "text"},
+				{Key: "SIGNUPS_ALLOWED", Label: "Izinkan Registrasi Baru (true/false)", Default: "false", Type: "text"},
 				{Key: "DOMAIN", Label: "Domain Publik HTTPS", Default: "https://vault.example.com", Type: "text"},
 			},
 			DockerComposeYAML: `services:
@@ -233,9 +248,9 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
     image: vaultwarden/server:latest
     restart: unless-stopped
     ports:
-      - "8088:80"
+      - "127.0.0.1:8088:80"
     environment:
-      SIGNUPS_ALLOWED: "true"
+      SIGNUPS_ALLOWED: "false"
       DOMAIN: https://vault.example.com
     volumes:
       - ./vw_data:/data
@@ -279,7 +294,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			Icon:           "ri-database-2-line",
 			Image:          "postgres:16-alpine",
 			DefaultPort:    5432,
-			DefaultPorts:   []string{"5432:5432"},
+			DefaultPorts:   []string{"127.0.0.1:5432:5432"},
 			DefaultVolumes: []string{"./pg_data:/var/lib/postgresql/data"},
 			VolumeMount:    "/var/lib/postgresql/data",
 			DefaultEnv: map[string]string{
@@ -297,7 +312,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
     image: postgres:16-alpine
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: PgStrongPass2026!
@@ -314,7 +329,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			Icon:           "ri-database-line",
 			Image:          "mysql:8.4",
 			DefaultPort:    3307,
-			DefaultPorts:   []string{"3307:3306"},
+			DefaultPorts:   []string{"127.0.0.1:3307:3306"},
 			DefaultVolumes: []string{"./mysql_data:/var/lib/mysql"},
 			VolumeMount:    "/var/lib/mysql",
 			DefaultEnv: map[string]string{
@@ -334,7 +349,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
     image: mysql:8.4
     restart: unless-stopped
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     environment:
       MYSQL_ROOT_PASSWORD: MysqlRootPass2026!
       MYSQL_DATABASE: appdb
@@ -352,7 +367,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			Icon:           "ri-server-line",
 			Image:          "mariadb:11",
 			DefaultPort:    3308,
-			DefaultPorts:   []string{"3308:3306"},
+			DefaultPorts:   []string{"127.0.0.1:3308:3306"},
 			DefaultVolumes: []string{"./mariadb_data:/var/lib/mysql"},
 			VolumeMount:    "/var/lib/mysql",
 			DefaultEnv: map[string]string{
@@ -372,7 +387,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
     image: mariadb:11
     restart: unless-stopped
     ports:
-      - "3308:3306"
+      - "127.0.0.1:3308:3306"
     environment:
       MARIADB_ROOT_PASSWORD: MariaRootPass2026!
       MARIADB_DATABASE: appdb
@@ -390,7 +405,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			Icon:           "ri-flashlight-line",
 			Image:          "redis:7-alpine",
 			DefaultPort:    6379,
-			DefaultPorts:   []string{"6379:6379"},
+			DefaultPorts:   []string{"127.0.0.1:6379:6379"},
 			DefaultVolumes: []string{"./redis_data:/data"},
 			VolumeMount:    "/data",
 			DefaultEnv:     map[string]string{"REDIS_PASSWORD": "RedisStrongPass2026!"},
@@ -401,9 +416,11 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --appendonly yes --requirepass RedisStrongPass2026!
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$REDIS_PASSWORD\""]
+    environment:
+      REDIS_PASSWORD: RedisStrongPass2026!
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - ./redis_data:/data
 `,
@@ -416,7 +433,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 			Icon:           "ri-leaf-line",
 			Image:          "mongo:7",
 			DefaultPort:    27017,
-			DefaultPorts:   []string{"27017:27017"},
+			DefaultPorts:   []string{"127.0.0.1:27017:27017"},
 			DefaultVolumes: []string{"./mongo_data:/data/db"},
 			VolumeMount:    "/data/db",
 			DefaultEnv: map[string]string{
@@ -432,7 +449,7 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
     image: mongo:7
     restart: unless-stopped
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
     environment:
       MONGO_INITDB_ROOT_USERNAME: root
       MONGO_INITDB_ROOT_PASSWORD: MongoStrongPass2026!
@@ -494,11 +511,16 @@ func (m *Manager) GetTemplates() []OneClickTemplate {
 func RenderTemplateCompose(tpl OneClickTemplate, req DeployTemplateRequest) string {
 	yamlContent := tpl.DockerComposeYAML
 
-	// 1. Terapkan override port tunggal dari field req.Port (jika disediakan oleh UI modal)
+	// 1. Terapkan override port tunggal dari field req.Port (mempertahankan prefix bind 127.0.0.1 bila ada)
 	if req.Port > 0 && req.Port <= 65535 && len(tpl.DefaultPorts) > 0 {
 		first := tpl.DefaultPorts[0]
-		parts := strings.SplitN(first, ":", 2)
-		if len(parts) == 2 {
+		parts := strings.Split(first, ":")
+		if len(parts) == 3 {
+			customMapping := fmt.Sprintf("%s:%d:%s", parts[0], req.Port, parts[2])
+			if customMapping != first {
+				yamlContent = strings.ReplaceAll(yamlContent, `"`+first+`"`, `"`+customMapping+`"`)
+			}
+		} else if len(parts) == 2 {
 			customMapping := fmt.Sprintf("%d:%s", req.Port, parts[1])
 			if customMapping != first {
 				yamlContent = strings.ReplaceAll(yamlContent, `"`+first+`"`, `"`+customMapping+`"`)
@@ -554,21 +576,18 @@ func RenderTemplateCompose(tpl OneClickTemplate, req DeployTemplateRequest) stri
 		if !ok || defVal == "" || defVal == val {
 			continue
 		}
-		yamlContent = strings.ReplaceAll(yamlContent, key+": "+defVal, key+": "+val)
-		yamlContent = strings.ReplaceAll(yamlContent, key+`: "`+defVal+`"`, key+`: "`+val+`"`)
-		// Khusus template seperti Redis yang menaruh password langsung di command flag
-		if key == "REDIS_PASSWORD" {
-			yamlContent = strings.ReplaceAll(yamlContent, "--requirepass "+defVal, "--requirepass "+val)
-		}
+		quotedVal := quoteYAMLString(val)
+		yamlContent = strings.ReplaceAll(yamlContent, key+": "+defVal, key+": "+quotedVal)
+		yamlContent = strings.ReplaceAll(yamlContent, key+`: "`+defVal+`"`, key+": "+quotedVal)
 		// Khusus WordPress yang menyalin nilai password/user/db ke kontainer db juga
 		if tpl.ID == "wordpress" {
 			switch key {
 			case "WORDPRESS_DB_USER":
-				yamlContent = strings.ReplaceAll(yamlContent, "MYSQL_USER: "+defVal, "MYSQL_USER: "+val)
+				yamlContent = strings.ReplaceAll(yamlContent, "MYSQL_USER: "+defVal, "MYSQL_USER: "+quotedVal)
 			case "WORDPRESS_DB_PASSWORD":
-				yamlContent = strings.ReplaceAll(yamlContent, "MYSQL_PASSWORD: "+defVal, "MYSQL_PASSWORD: "+val)
+				yamlContent = strings.ReplaceAll(yamlContent, "MYSQL_PASSWORD: "+defVal, "MYSQL_PASSWORD: "+quotedVal)
 			case "WORDPRESS_DB_NAME":
-				yamlContent = strings.ReplaceAll(yamlContent, "MYSQL_DATABASE: "+defVal, "MYSQL_DATABASE: "+val)
+				yamlContent = strings.ReplaceAll(yamlContent, "MYSQL_DATABASE: "+defVal, "MYSQL_DATABASE: "+quotedVal)
 			}
 		}
 	}
@@ -599,6 +618,23 @@ func (m *Manager) DeployTemplate(ctx context.Context, req DeployTemplateRequest)
 	}
 	if !IsValidProjectName(projName) {
 		return fmt.Errorf("nama proyek hanya boleh menggunakan huruf, angka, tanda hubung (-), atau garis bawah (_)")
+	}
+
+	// Bangkitkan sandi acak kriptografis otomatis apabila parameter bertipe password masih kosong atau masih nilai placeholder bawaan
+	if req.EnvValues == nil {
+		req.EnvValues = make(map[string]string)
+	}
+	for _, p := range targetTpl.EnvParams {
+		if p.Type != "password" {
+			continue
+		}
+		cur := strings.TrimSpace(req.EnvValues[p.Key])
+		if cur == "" {
+			cur = strings.TrimSpace(req.Env[p.Key])
+		}
+		if cur == "" || cur == p.Default {
+			req.EnvValues[p.Key] = randomTemplatePassword()
+		}
 	}
 
 	yamlContent := RenderTemplateCompose(*targetTpl, req)

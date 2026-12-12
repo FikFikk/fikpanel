@@ -239,6 +239,19 @@ func MeasureOriginLatencyMs() int {
 	return 0
 }
 
+// isValidIPOrCIDR memverifikasi bahwa target adalah IP tunggal atau blok CIDR valid tanpa karakter injeksi Nginx
+func isValidIPOrCIDR(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, " \t\r\n;\"'{}") {
+		return false
+	}
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	_, _, err := net.ParseCIDR(s)
+	return err == nil
+}
+
 // sanitizeNginxPattern membersihkan karakter kutip/semicolon agar aman dimasukkan ke konfigurasi Nginx
 func sanitizeNginxPattern(s string) string {
 	r := strings.NewReplacer(
@@ -333,13 +346,13 @@ func BuildNginxWAFConfig(globalEnabled bool, rules []WAFRule, sites []WAFSite, a
 	b.WriteString("# --- 1. Hierarki Akses IP (Whitelist & Blacklist) ---\n")
 	for _, r := range ipWhite {
 		ipTarget := strings.TrimSpace(r.StartIP)
-		if ipTarget != "" && (net.ParseIP(ipTarget) != nil || strings.Contains(ipTarget, "/")) {
+		if isValidIPOrCIDR(ipTarget) {
 			b.WriteString(fmt.Sprintf("allow %s; # Whitelist: %s\n", ipTarget, sanitizeNginxPattern(r.Remarks)))
 		}
 	}
 	for _, r := range ipBlack {
 		ipTarget := strings.TrimSpace(r.StartIP)
-		if ipTarget != "" && (net.ParseIP(ipTarget) != nil || strings.Contains(ipTarget, "/")) {
+		if isValidIPOrCIDR(ipTarget) {
 			b.WriteString(fmt.Sprintf("deny %s; # Blacklist: %s\n", ipTarget, sanitizeNginxPattern(r.Remarks)))
 		}
 	}

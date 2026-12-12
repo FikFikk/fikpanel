@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,31 +71,21 @@ func cleanupExpiredCeremonies(m map[string]pendingWebAuthnSession) {
 	}
 }
 
-// buildWebAuthnForRequest membentuk konfigurasi WebAuthn dinamis sesuai domain/origin HTTPS permintaan saat ini
+// buildWebAuthnForRequest membentuk konfigurasi WebAuthn ketat yang hanya mengizinkan origin host panel aktif
 func (s *Server) buildWebAuthnForRequest(r *http.Request) (*webauthn.WebAuthn, error) {
 	rawHost := strings.TrimSpace(r.Host)
-	if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
-		rawHost = strings.Split(xfHost, ",")[0]
+	// Hanya percayai X-Forwarded-Host apabila koneksi berasal dari reverse proxy loopback lokal
+	if isLoopbackRemote(r) {
+		if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
+			rawHost = strings.TrimSpace(strings.Split(xfHost, ",")[0])
+		}
 	}
 
-	originHeader := strings.TrimSpace(r.Header.Get("Origin"))
 	hostOnly := rawHost
 	if h, _, err := net.SplitHostPort(rawHost); err == nil {
 		hostOnly = h
 	}
 	hostOnly = strings.Trim(strings.ToLower(strings.TrimSpace(hostOnly)), "[]")
-
-	// Jika Origin header ada dan valid, pastikan host-nya selaras
-	origins := make([]string, 0, 3)
-	if originHeader != "" {
-		if u, err := url.Parse(originHeader); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
-			origHost := strings.ToLower(u.Hostname())
-			if hostOnly == "" {
-				hostOnly = origHost
-			}
-			origins = append(origins, u.Scheme+"://"+u.Host)
-		}
-	}
 
 	if hostOnly == "" {
 		return nil, fmt.Errorf("domain host tidak dikenali untuk WebAuthn")
@@ -107,16 +96,19 @@ func (s *Server) buildWebAuthnForRequest(r *http.Request) (*webauthn.WebAuthn, e
 		return nil, fmt.Errorf("Passkey/WebAuthn mewajibkan akses melalui domain HTTPS atau localhost (tidak didukung browser pada alamat IP mentah)")
 	}
 
+	// Bangun daftar RPOrigins ketat dari host server; jangan pernah menambahkan header Origin mentah tanpa verifikasi host & skema
+	origins := make([]string, 0, 2)
 	if rawHost != "" {
-		httpsOrigin := "https://" + rawHost
-		if !containsString(origins, httpsOrigin) {
-			origins = append(origins, httpsOrigin)
-		}
+		origins = append(origins, "https://"+rawHost)
 		if hostOnly == "localhost" {
-			httpOrigin := "http://" + rawHost
-			if !containsString(origins, httpOrigin) {
-				origins = append(origins, httpOrigin)
-			}
+			origins = append(origins, "http://"+rawHost)
+		}
+	}
+
+	// Validasi eksplisit header Origin bila disertakan oleh browser agar subdomain tidak bisa me-relay assertion WebAuthn
+	if originHeader := strings.TrimSpace(r.Header.Get("Origin")); originHeader != "" {
+		if !containsString(origins, originHeader) {
+			return nil, fmt.Errorf("origin WebAuthn tidak sesuai dengan host panel")
 		}
 	}
 
@@ -498,7 +490,7 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(sessionDur.Seconds()),
 	})

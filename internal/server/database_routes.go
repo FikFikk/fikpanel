@@ -1,13 +1,14 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"fikpanel/internal/database"
 	"fikpanel/internal/store"
@@ -643,7 +644,7 @@ func (s *Server) handleWebGuiStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleWebGuiSSO membuat token sesi SSO instan dan menghasilkan URL target redirect
+// handleWebGuiSSO membuat token sesi SSO acak 256-bit sekali pakai (wajib Vault terbuka bila memuat password)
 func (s *Server) handleWebGuiSSO(w http.ResponseWriter, r *http.Request) {
 	isInstalled, _ := database.IsPhpMyAdminInstalled()
 	if !isInstalled {
@@ -660,11 +661,27 @@ func (s *Server) handleWebGuiSSO(w http.ResponseWriter, r *http.Request) {
 	var req WebGuiSSORequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	ssoToken := fmt.Sprintf("pma_sso_%d_%d", time.Now().Unix(), time.Now().UnixNano()%100000)
+	targetDb := strings.TrimSpace(req.Database)
+	// Wajibkan Vault Step-Up terbuka saat mengakses sesi SSO kredensial database tersimpan
+	if targetDb != "" {
+		if unlocked, _ := s.isVaultUnlocked(r); !unlocked {
+			writeJSON(w, http.StatusLocked, map[string]interface{}{
+				"ok":           false,
+				"vault_locked": true,
+				"error":        "Vault terkunci: verifikasi Passkey biometrik atau kata sandi admin untuk membuka Web GUI SSO database",
+			})
+			return
+		}
+	}
+
+	tokBytes := make([]byte, 32)
+	if _, err := rand.Read(tokBytes); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal membangkitkan token SSO acak"})
+		return
+	}
+	ssoToken := "pma_sso_" + hex.EncodeToString(tokBytes)
 
 	var redirectURL string
-	targetDb := strings.TrimSpace(req.Database)
-
 	mode := strings.ToLower(strings.TrimSpace(req.AccessMode))
 	if mode == "" {
 		if strings.TrimSpace(req.TargetDomain) != "" {
@@ -674,19 +691,14 @@ func (s *Server) handleWebGuiSSO(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Bentuk parameter rute resmi phpMyAdmin 5 (sesuai Screenshot 2)
-	var queryParts []string
-	if targetDb != "" {
-		queryParts = append(queryParts, fmt.Sprintf("route=/database/structure&db=%s", targetDb))
-	}
 	userName := strings.TrimSpace(req.Username)
 	if userName == "" {
 		userName = targetDb
 	}
 	pass := strings.TrimSpace(req.Password)
 	if targetDb != "" {
-		var dbUser, dbPass, dbLoc string
-		err := s.store.DB().QueryRowContext(r.Context(), "SELECT username, password, location FROM databases WHERE name = ? LIMIT 1", targetDb).Scan(&dbUser, &dbPass, &dbLoc)
+		var dbUser, dbPass string
+		err := s.store.DB().QueryRowContext(r.Context(), "SELECT username, password FROM databases WHERE engine = 'mysql' AND name = ? LIMIT 1", targetDb).Scan(&dbUser, &dbPass)
 		if err == nil {
 			if userName == "" || userName == targetDb {
 				userName = dbUser
@@ -694,19 +706,13 @@ func (s *Server) handleWebGuiSSO(w http.ResponseWriter, r *http.Request) {
 			if pass == "" {
 				pass = dbPass
 			}
-			// Pastikan akun MySQL fisik selalu aktif dan hak aksesnya valid sebelum diarahkan ke phpMyAdmin
-			_ = database.ProvisionDatabase(r.Context(), "mysql", targetDb, userName, pass, dbLoc)
 		}
 	}
 
 	database.StorePmaSSOSession(ssoToken, targetDb, userName, pass)
 
-	if userName != "" {
-		queryParts = append(queryParts, fmt.Sprintf("user=%s", userName))
-		queryParts = append(queryParts, fmt.Sprintf("pma_username=%s", userName))
-	}
-	queryParts = append(queryParts, fmt.Sprintf("sso_token=%s", ssoToken))
-	qs := strings.Join(queryParts, "&")
+	// Kirim hanya sso_token sekali pakai (tanpa memaparkan username atau query raw ke refleksi skrip)
+	qs := fmt.Sprintf("sso_token=%s", ssoToken)
 
 	switch mode {
 	case "domain":

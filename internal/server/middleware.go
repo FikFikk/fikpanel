@@ -74,6 +74,20 @@ func getIP(r *http.Request) string {
 	return host
 }
 
+// isLoopbackRemote memeriksa apakah koneksi TCP langsung berasal dari loopback lokal (mis. reverse proxy lokal)
+func isLoopbackRemote(r *http.Request) bool {
+	ip := net.ParseIP(strings.Trim(getIP(r), "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// isHTTPSRequest menentukan apakah permintaan datang melalui HTTPS (langsung TLS atau lewat reverse proxy loopback tepercaya)
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return isLoopbackRemote(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
 // AuthMiddleware memverifikasi cookie sesi login pengguna
 func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,13 +148,19 @@ func (s *Server) SecurityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// IPAllowlistMiddleware membatasi akses endpoint /api/* sesuai IP Blacklist (Brute Force Guard) & IP Allowlist panel
+// IPAllowlistMiddleware membatasi akses endpoint /api/*, /mcp, dan /pma|phpmyadmin sesuai IP Blacklist & IP Allowlist panel
 func (s *Server) IPAllowlistMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") &&
-			r.URL.Path != "/api/settings/public" &&
-			r.URL.Path != "/api/status/public" &&
-			!strings.HasPrefix(r.URL.Path, "/api/webhooks/git/") {
+		p := r.URL.Path
+		lowerP := strings.ToLower(p)
+		isProtectedEdge := strings.HasPrefix(p, "/api/") ||
+			p == "/mcp" || strings.HasPrefix(p, "/mcp/") ||
+			strings.HasPrefix(lowerP, "/pma/") || lowerP == "/pma" ||
+			strings.HasPrefix(lowerP, "/phpmyadmin/") || lowerP == "/phpmyadmin"
+		if isProtectedEdge &&
+			p != "/api/settings/public" &&
+			p != "/api/status/public" &&
+			!strings.HasPrefix(p, "/api/webhooks/git/") {
 			clientIP := getIP(r)
 			// Tolak langsung alamat IP yang sedang berada di daftar hitam aktif Security Center
 			if s.firewall != nil {

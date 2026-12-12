@@ -25,17 +25,18 @@ import (
 	"fikpanel/internal/store"
 )
 
-// fullRuntimeExecEnv menyusun variabel environment aman untuk build & eksekusi PHP, Node, Go, dan Python
+// fullRuntimeExecEnv menyusun variabel environment aman untuk build & eksekusi PHP, Node, Go, dan Python sebagai www-data
 func fullRuntimeExecEnv() []string {
 	return append(os.Environ(),
-		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/root/.bun/bin",
+		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/www/.local/bin:/var/www/.bun/bin",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new",
-		"COMPOSER_ALLOW_SUPERUSER=1",
 		"COMPOSER_MEMORY_LIMIT=-1",
 		"NODE_OPTIONS=--max-old-space-size=768",
 		"CI=true",
-		"HOME=/root",
+		"HOME=/var/www",
+		"GOPATH=/var/www/go",
+		"GOCACHE=/var/www/.cache/go-build",
 	)
 }
 
@@ -337,11 +338,11 @@ func inspectLocalProject(projectDir string) projectInspection {
 				insp.Framework = "Echo"
 			}
 		}
-		// Periksa apakah main.go berada di root atau di dalam cmd/<app>
+		// Periksa apakah main.go berada di root atau di dalam cmd/<app> dengan nama direktori tervalidasi
 		if !exists("main.go") {
 			if entries, err := os.ReadDir(filepath.Join(projectDir, "cmd")); err == nil {
 				for _, e := range entries {
-					if e.IsDir() && exists("cmd", e.Name(), "main.go") {
+					if e.IsDir() && reSafeGoSubdir.MatchString(e.Name()) && exists("cmd", e.Name(), "main.go") {
 						insp.GoEntry = "./cmd/" + e.Name()
 						break
 					}
@@ -414,8 +415,12 @@ func detectDjangoWSGIModule(projectDir string) string {
 			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || e.Name() == "venv" {
 				continue
 			}
+			cand := e.Name() + ".wsgi:application"
+			if !reSafePyModName.MatchString(cand) {
+				continue
+			}
 			if _, statErr := os.Stat(filepath.Join(projectDir, e.Name(), "wsgi.py")); statErr == nil {
-				return e.Name() + ".wsgi:application"
+				return cand
 			}
 		}
 	}
@@ -567,7 +572,7 @@ module.exports = {
 	return err
 }
 
-// ensureGoSystemdService mengompilasi biner Go dan memasang/merestart unit systemd terkelola
+// ensureGoSystemdService mengompilasi biner Go dan memasang/merestart unit systemd terkelola secara unprivileged
 func ensureGoSystemdService(ctx context.Context, site *store.Site, projectDir, appPort string, insp projectInspection, execEnv []string, appendLog func(string, string)) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -575,14 +580,25 @@ func ensureGoSystemdService(ctx context.Context, site *store.Site, projectDir, a
 	if appPort == "" {
 		appPort = extractSitePort(site.Upstream, "8100")
 	}
-	entry := insp.GoEntry
+	if _, err := strconv.Atoi(appPort); err != nil {
+		return fmt.Errorf("port aplikasi Go tidak valid: %q", appPort)
+	}
+	entry := strings.TrimSpace(insp.GoEntry)
 	if entry == "" {
 		entry = "."
 	}
+	if entry != "." {
+		sub := strings.TrimPrefix(entry, "./cmd/")
+		if !strings.HasPrefix(entry, "./cmd/") || !reSafeGoSubdir.MatchString(sub) {
+			return fmt.Errorf("entrypoint Go tidak valid: %q", entry)
+		}
+	}
 	binPath := filepath.Join(projectDir, ".fikpanel-bin")
-	buildCmd := exec.CommandContext(ctx, "sh", "-c", fmt.Sprintf("go build -o %q %s", binPath, entry))
+	// Eksekusi go build langsung tanpa shell dan sebagai www-data untuk mencegah command injection dan privilege escalation
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "--", entry)
 	buildCmd.Dir = projectDir
 	buildCmd.Env = execEnv
+	configureSiteCmdAsWebUser(buildCmd)
 	buildOut, buildErr := buildCmd.CombinedOutput()
 	appendLog("go build "+entry, string(buildOut))
 	if buildErr != nil {
@@ -598,6 +614,10 @@ After=network.target
 
 [Service]
 Type=simple
+User=www-data
+Group=www-data
+NoNewPrivileges=true
+PrivateTmp=true
 WorkingDirectory=%s
 EnvironmentFile=-%s/.env
 Environment=PORT=%s
@@ -617,14 +637,14 @@ WantedBy=multi-user.target
 		return fmt.Errorf("gagal menulis unit systemd %s: %w", unitName, err)
 	}
 
-	sysCmd := exec.CommandContext(ctx, "sh", "-c", fmt.Sprintf("systemctl daemon-reload && systemctl enable %q && systemctl restart %q", unitName, unitName))
-	sysCmd.Env = execEnv
-	sysOut, sysErr := sysCmd.CombinedOutput()
+	_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
+	_ = exec.CommandContext(ctx, "systemctl", "enable", unitName).Run()
+	sysOut, sysErr := exec.CommandContext(ctx, "systemctl", "restart", unitName).CombinedOutput()
 	appendLog("systemctl restart "+unitName, string(sysOut))
 	return sysErr
 }
 
-// ensurePythonSystemdService menyiapkan .venv terisolasi (aman PEP 668), install dependensi, dan menjalankan Uvicorn/Gunicorn via systemd
+// ensurePythonSystemdService menyiapkan .venv terisolasi (aman PEP 668), install dependensi, dan menjalankan Uvicorn/Gunicorn via systemd unprivileged
 func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDir, appPort string, insp projectInspection, execEnv []string, appendLog func(string, string)) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -632,12 +652,16 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 	if appPort == "" {
 		appPort = extractSitePort(site.Upstream, "8500")
 	}
+	if _, err := strconv.Atoi(appPort); err != nil {
+		return fmt.Errorf("port aplikasi Python tidak valid: %q", appPort)
+	}
 
 	venvDir := filepath.Join(projectDir, ".venv")
 	if _, err := os.Stat(filepath.Join(venvDir, "bin", "python")); err != nil {
 		venvCmd := exec.CommandContext(ctx, "python3", "-m", "venv", venvDir)
 		venvCmd.Dir = projectDir
 		venvCmd.Env = execEnv
+		configureSiteCmdAsWebUser(venvCmd)
 		vOut, vErr := venvCmd.CombinedOutput()
 		appendLog("python3 -m venv .venv", string(vOut))
 		if vErr != nil {
@@ -652,6 +676,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 		pipCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "-r", "requirements.txt")
 		pipCmd.Dir = projectDir
 		pipCmd.Env = execEnv
+		configureSiteCmdAsWebUser(pipCmd)
 		pOut, pErr := pipCmd.CombinedOutput()
 		appendLog(".venv/bin/pip install -r requirements.txt", string(pOut))
 		if pErr != nil {
@@ -661,36 +686,64 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 		pipCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", ".")
 		pipCmd.Dir = projectDir
 		pipCmd.Env = execEnv
+		configureSiteCmdAsWebUser(pipCmd)
 		pOut, _ := pipCmd.CombinedOutput()
 		appendLog(".venv/bin/pip install .", string(pOut))
 	}
 
-	// Tentukan perintah ExecStart sesuai framework Python
+	// Tentukan perintah ExecStart sesuai framework Python dengan validasi nama modul ketat
 	var execStart string
 	switch insp.PythonFramework {
 	case "django":
-		migCmd := exec.CommandContext(ctx, "sh", "-c", fmt.Sprintf("%q manage.py migrate --noinput && (%q manage.py collectstatic --noinput || true)", pyBin, pyBin))
+		if !reSafePyModName.MatchString(insp.PythonWSGI) {
+			return fmt.Errorf("nama modul WSGI Django tidak valid: %q", insp.PythonWSGI)
+		}
+		migCmd := exec.CommandContext(ctx, pyBin, "manage.py", "migrate", "--noinput")
 		migCmd.Dir = projectDir
 		migCmd.Env = execEnv
+		configureSiteCmdAsWebUser(migCmd)
 		mOut, _ := migCmd.CombinedOutput()
-		appendLog("django migrate & collectstatic", string(mOut))
+		csCmd := exec.CommandContext(ctx, pyBin, "manage.py", "collectstatic", "--noinput")
+		csCmd.Dir = projectDir
+		csCmd.Env = execEnv
+		configureSiteCmdAsWebUser(csCmd)
+		csOut, _ := csCmd.CombinedOutput()
+		appendLog("django migrate & collectstatic", strings.TrimSpace(string(mOut)+"\n"+string(csOut)))
 
 		if _, err := os.Stat(filepath.Join(venvDir, "bin", "gunicorn")); err != nil {
-			_, _ = exec.CommandContext(ctx, pipBin, "install", "--no-input", "gunicorn").CombinedOutput()
+			gCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "gunicorn")
+			gCmd.Dir = projectDir
+			gCmd.Env = execEnv
+			configureSiteCmdAsWebUser(gCmd)
+			_, _ = gCmd.CombinedOutput()
 		}
 		execStart = fmt.Sprintf("%s/bin/gunicorn %s --bind 127.0.0.1:%s --workers 2", venvDir, insp.PythonWSGI, appPort)
 	case "flask":
+		if !reSafePyModName.MatchString(insp.PythonWSGI) {
+			return fmt.Errorf("nama modul WSGI Flask tidak valid: %q", insp.PythonWSGI)
+		}
 		if _, err := os.Stat(filepath.Join(venvDir, "bin", "gunicorn")); err != nil {
-			_, _ = exec.CommandContext(ctx, pipBin, "install", "--no-input", "gunicorn").CombinedOutput()
+			gCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "gunicorn")
+			gCmd.Dir = projectDir
+			gCmd.Env = execEnv
+			configureSiteCmdAsWebUser(gCmd)
+			_, _ = gCmd.CombinedOutput()
 		}
 		execStart = fmt.Sprintf("%s/bin/gunicorn %s --bind 127.0.0.1:%s --workers 2", venvDir, insp.PythonWSGI, appPort)
 	default:
 		if _, err := os.Stat(filepath.Join(venvDir, "bin", "uvicorn")); err != nil {
-			_, _ = exec.CommandContext(ctx, pipBin, "install", "--no-input", "uvicorn").CombinedOutput()
+			uCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "uvicorn")
+			uCmd.Dir = projectDir
+			uCmd.Env = execEnv
+			configureSiteCmdAsWebUser(uCmd)
+			_, _ = uCmd.CombinedOutput()
 		}
 		asgiTarget := insp.PythonASGI
 		if asgiTarget == "" {
 			asgiTarget = "main:app"
+		}
+		if !reSafePyModName.MatchString(asgiTarget) {
+			return fmt.Errorf("nama modul ASGI Python tidak valid: %q", asgiTarget)
 		}
 		execStart = fmt.Sprintf("%s/bin/uvicorn %s --host 127.0.0.1 --port %s", venvDir, asgiTarget, appPort)
 	}
@@ -703,6 +756,10 @@ After=network.target
 
 [Service]
 Type=simple
+User=www-data
+Group=www-data
+NoNewPrivileges=true
+PrivateTmp=true
 WorkingDirectory=%s
 EnvironmentFile=-%s/.env
 Environment=PORT=%s
@@ -721,9 +778,9 @@ WantedBy=multi-user.target
 		return fmt.Errorf("gagal menulis unit systemd %s: %w", unitName, err)
 	}
 
-	sysCmd := exec.CommandContext(ctx, "sh", "-c", fmt.Sprintf("systemctl daemon-reload && systemctl enable %q && systemctl restart %q", unitName, unitName))
-	sysCmd.Env = execEnv
-	sysOut, sysErr := sysCmd.CombinedOutput()
+	_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
+	_ = exec.CommandContext(ctx, "systemctl", "enable", unitName).Run()
+	sysOut, sysErr := exec.CommandContext(ctx, "systemctl", "restart", unitName).CombinedOutput()
 	appendLog("systemctl restart "+unitName, string(sysOut))
 	return sysErr
 }
@@ -740,12 +797,13 @@ func (s *Server) buildAndStartNonPHPProject(ctx context.Context, site *store.Sit
 		_ = s.store.UpdateSite(ctx, site)
 	}
 
-	// Kasus 1: Static SPA (Vite / React / Vue / Svelte / Astro static) — build lalu layani langsung oleh Nginx tanpa PM2
+	// Kasus 1: Static SPA (Vite / React / Vue / Svelte / Astro static) — build sebagai www-data lalu layani langsung oleh Nginx
 	if insp.IsStaticSPA || (site.Kind == "static" && insp.HasBuildScript) {
 		script := nodeInstallBuildScript(insp.PackageManager, insp.HasBuildScript)
 		cmd := exec.CommandContext(ctx, "sh", "-c", script)
 		cmd.Dir = projectDir
 		cmd.Env = execEnv
+		configureSiteCmdAsWebUser(cmd)
 		out, err := cmd.CombinedOutput()
 		appendLog("SPA build ("+insp.PackageManager+")", string(out))
 		if err != nil {
@@ -789,23 +847,26 @@ func (s *Server) buildAndStartNonPHPProject(ctx context.Context, site *store.Sit
 		cmd := exec.CommandContext(ctx, "sh", "-c", script)
 		cmd.Dir = projectDir
 		cmd.Env = execEnv
+		configureSiteCmdAsWebUser(cmd)
 		out, err := cmd.CombinedOutput()
 		appendLog("Node build ("+insp.PackageManager+")", string(out))
 		if err != nil {
 			warnings = append(warnings, "Build Node.js gagal; periksa log deployment")
 		}
 
-		// Jalankan migrasi ORM otomatis jika Prisma / Drizzle terdeteksi
+		// Jalankan migrasi ORM otomatis sebagai www-data jika Prisma / Drizzle terdeteksi
 		if insp.HasPrisma {
 			pCmd := exec.CommandContext(ctx, "sh", "-c", "npx prisma generate && (npx prisma migrate deploy || true)")
 			pCmd.Dir = projectDir
 			pCmd.Env = execEnv
+			configureSiteCmdAsWebUser(pCmd)
 			pOut, _ := pCmd.CombinedOutput()
 			appendLog("prisma generate & migrate", string(pOut))
 		} else if insp.HasDrizzle {
 			dCmd := exec.CommandContext(ctx, "sh", "-c", "npx drizzle-kit push --force || npx drizzle-kit push || true")
 			dCmd.Dir = projectDir
 			dCmd.Env = execEnv
+			configureSiteCmdAsWebUser(dCmd)
 			dOut, _ := dCmd.CombinedOutput()
 			appendLog("drizzle-kit push", string(dOut))
 		}
@@ -1609,8 +1670,12 @@ func (s *Server) handleGetSiteEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	projectDir := resolveSiteProjectDir(site)
 	envPath := filepath.Join(projectDir, ".env")
-	rawBytes, readErr := os.ReadFile(envPath)
+	rawBytes, readErr := readRegularFileNoSymlink(envPath, 2*1024*1024)
 	exists := readErr == nil
+	if readErr != nil && !os.IsNotExist(readErr) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "berkas .env tidak valid (bukan berkas reguler): " + readErr.Error()})
+		return
+	}
 	rawStr := ""
 	if exists {
 		rawStr = string(rawBytes)
@@ -1682,7 +1747,7 @@ func (s *Server) handleUpdateSiteEnv(w http.ResponseWriter, r *http.Request) {
 		finalContent = strings.Join(lines, "\n") + "\n"
 	}
 
-	if err := os.WriteFile(envPath, []byte(finalContent), 0o640); err != nil {
+	if err := writeFileAtomicNoSymlink(envPath, []byte(finalContent), 0o640); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan berkas .env: " + err.Error()})
 		return
 	}
@@ -1690,7 +1755,7 @@ func (s *Server) handleUpdateSiteEnv(w http.ResponseWriter, r *http.Request) {
 	reloadedNote := ""
 	if runtime.GOOS != "windows" {
 		if site.Kind == "php" {
-			_ = exec.CommandContext(r.Context(), "chown", "www-data:www-data", envPath).Run()
+			_ = exec.CommandContext(r.Context(), "chown", "-h", "www-data:www-data", envPath).Run()
 			_ = os.Chmod(envPath, 0o640)
 		}
 		if req.ApplyCache {
@@ -2021,6 +2086,8 @@ After=network.target mysql.service mariadb.service redis-server.service
 Type=simple
 User=www-data
 Group=www-data
+NoNewPrivileges=true
+PrivateTmp=true
 WorkingDirectory=%s
 ExecStart=%s artisan queue:work --sleep=3 --tries=%d --timeout=%d --max-time=3600
 Restart=always
@@ -2035,7 +2102,9 @@ WantedBy=multi-user.target
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menulis unit queue worker: " + err.Error()})
 			return
 		}
-		out, cmdErr := exec.CommandContext(qctx, "sh", "-c", fmt.Sprintf("systemctl daemon-reload && systemctl enable %q && systemctl restart %q", unitName, unitName)).CombinedOutput()
+		_ = exec.CommandContext(qctx, "systemctl", "daemon-reload").Run()
+		_ = exec.CommandContext(qctx, "systemctl", "enable", unitName).Run()
+		out, cmdErr := exec.CommandContext(qctx, "systemctl", "restart", unitName).CombinedOutput()
 		if cmdErr != nil {
 			s.auditSite(r, "site.laravel.queue", site.Domain, false, string(out))
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gagal menjalankan queue worker: " + strings.TrimSpace(string(out))})

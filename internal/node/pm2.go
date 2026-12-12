@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -67,7 +68,14 @@ func resolveBinary(name string) (string, error) {
 	return resolveBinaryForUser(name, "")
 }
 
-// resolveBinaryForUser mencari biner untuk user tertentu (termasuk NVM/npm-global milik user tersebut)
+var validPM2UserRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+
+// isValidPM2Username memvalidasi nama akun Linux agar aman dari path traversal /home/<username>
+func isValidPM2Username(u string) bool {
+	return validPM2UserRe.MatchString(u)
+}
+
+// resolveBinaryForUser mencari biner untuk user tertentu (dilarang mengeksekusi biner /home/* sebagai root)
 func resolveBinaryForUser(name string, username string) (string, error) {
 	if runtime.GOOS == "windows" {
 		if path, err := exec.LookPath(name + ".cmd"); err == nil {
@@ -78,8 +86,8 @@ func resolveBinaryForUser(name string, username string) (string, error) {
 		}
 	}
 
-	// Jika username spesifik diberikan di Linux, prioritaskan NVM/npm-global milik user tersebut
-	if runtime.GOOS == "linux" && username != "" && username != "root" {
+	// Jika username non-root valid diberikan di Linux, hanya cari NVM/npm-global milik user tersebut (dijalankan dengan sudo/runuser)
+	if runtime.GOOS == "linux" && username != "" && username != "root" && isValidPM2Username(username) {
 		userHome := filepath.Join("/home", username)
 		userPatterns := []string{
 			filepath.Join(userHome, ".nvm/versions/node/*/bin", name),
@@ -98,7 +106,7 @@ func resolveBinaryForUser(name string, username string) (string, error) {
 		return path, nil
 	}
 
-	// Cek lokasi umum di Linux
+	// Cek lokasi sistem milik root di Linux (jangan pernah mengeksekusi biner dari /home/* sebagai root!)
 	if runtime.GOOS == "linux" {
 		candidates := []string{
 			"/usr/local/bin/" + name,
@@ -111,18 +119,10 @@ func resolveBinaryForUser(name string, username string) (string, error) {
 			}
 		}
 
-		// Cek instalasi NVM di /root dan seluruh /home/*
-		nvmPatterns := []string{
-			filepath.Join("/root", ".nvm/versions/node/*/bin", name),
-			filepath.Join("/home/*", ".nvm/versions/node/*/bin", name),
-			filepath.Join("/home/*", ".npm-global/bin", name),
-			filepath.Join("/home/*", ".local/share/pnpm", name),
-			filepath.Join("/home/*", ".volta/bin", name),
-		}
-		for _, pat := range nvmPatterns {
-			if matches, _ := filepath.Glob(pat); len(matches) > 0 {
-				return matches[len(matches)-1], nil
-			}
+		// Hanya cek NVM milik /root saat menjalankan biner sebagai root
+		rootNvmPattern := filepath.Join("/root", ".nvm/versions/node/*/bin", name)
+		if matches, _ := filepath.Glob(rootNvmPattern); len(matches) > 0 {
+			return matches[len(matches)-1], nil
 		}
 	}
 
@@ -190,9 +190,16 @@ func discoverPM2Users() []pm2UserTarget {
 	return targets
 }
 
-// buildUserPM2Command menyusun perintah eksekusi PM2 atas nama user pemilik proses (sudo -u <username> pm2 ...)
+// buildUserPM2Command menyusun perintah eksekusi PM2 atas nama user pemilik proses (sudo/runuser -u <username> pm2 ...)
 func buildUserPM2Command(ctx context.Context, username string, args ...string) (*exec.Cmd, error) {
 	username = strings.TrimSpace(username)
+	if username == "" {
+		username = "root"
+	}
+	if username != "root" && !isValidPM2Username(username) {
+		return nil, fmt.Errorf("username PM2 tidak valid: %q", username)
+	}
+
 	pm2Bin, err := resolveBinaryForUser("pm2", username)
 	if err != nil {
 		return nil, err
@@ -200,10 +207,6 @@ func buildUserPM2Command(ctx context.Context, username string, args ...string) (
 
 	if runtime.GOOS != "linux" {
 		return exec.CommandContext(ctx, pm2Bin, args...), nil
-	}
-
-	if username == "" {
-		username = "root"
 	}
 
 	homeDir := "/root"
@@ -223,7 +226,7 @@ func buildUserPM2Command(ctx context.Context, username string, args ...string) (
 	pathParts = append(pathParts, "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
 	richPath := strings.Join(pathParts, ":")
 
-	// Jika target adalah user non-root, jalankan dengan sudo -u <username> dan PM2_HOME user tersebut
+	// Jika target adalah user non-root, WAJIB jalankan dengan sudo/runuser (fail-closed, dilarang jatuh ke root!)
 	if username != "root" {
 		if sudoBin, errSudo := exec.LookPath("sudo"); errSudo == nil {
 			sudoArgs := []string{
@@ -249,9 +252,10 @@ func buildUserPM2Command(ctx context.Context, username string, args ...string) (
 			ruArgs = append(ruArgs, args...)
 			return exec.CommandContext(ctx, runuserBin, ruArgs...), nil
 		}
+		return nil, fmt.Errorf("sudo/runuser tidak tersedia untuk menjalankan PM2 atas nama user %s", username)
 	}
 
-	// Eksekusi sebagai root (atau fallback jika sudo tidak tersedia) dengan PM2_HOME eksplisit
+	// Eksekusi sebagai root dengan PM2_HOME eksplisit
 	cmd := exec.CommandContext(ctx, pm2Bin, args...)
 	cmd.Env = append(os.Environ(),
 		"HOME="+homeDir,

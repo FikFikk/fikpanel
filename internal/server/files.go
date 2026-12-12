@@ -186,13 +186,18 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stat, err := os.Stat(targetPath)
+	stat, err := os.Lstat(targetPath)
 	if err != nil {
 		http.Error(w, `{"error":"berkas tidak ditemukan"}`, http.StatusNotFound)
 		return
 	}
 	if stat.IsDir() {
 		http.Error(w, `{"error":"path adalah direktori, bukan berkas"}`, http.StatusBadRequest)
+		return
+	}
+	// Tolak FIFO, socket, device, dan symlink agar pembacaan tidak pernah memblokir goroutine atau keluar batas path
+	if !stat.Mode().IsRegular() {
+		http.Error(w, `{"error":"hanya berkas reguler yang dapat dibaca atau diunduh"}`, http.StatusBadRequest)
 		return
 	}
 
@@ -210,9 +215,19 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	contentBytes, err := os.ReadFile(targetPath)
+	f, err := os.Open(targetPath)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"gagal membaca berkas: %v"}`, err), http.StatusInternalServerError)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("gagal membaca berkas: %v", err)})
+		return
+	}
+	defer f.Close()
+	if fst, serr := f.Stat(); serr != nil || !fst.Mode().IsRegular() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "berkas bukan berkas reguler yang valid"})
+		return
+	}
+	contentBytes, err := io.ReadAll(io.LimitReader(f, maxReadSize))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("gagal membaca berkas: %v", err)})
 		return
 	}
 
@@ -570,15 +585,31 @@ type FilePasteRequest struct {
 	DestinationDir string   `json:"destination_dir"`
 }
 
-// copyFile menyalin berkas tunggal secara aman
+// copyFile menyalin berkas tunggal secara aman tanpa mengikuti symlink atau membuka FIFO/device
 func copyFile(src, dst string) error {
+	lst, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if lst.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		return os.Symlink(target, dst)
+	}
+	if !lst.Mode().IsRegular() {
+		return fmt.Errorf("berkas khusus non-reguler dilewati")
+	}
+
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, lst.Mode().Perm())
 	if err != nil {
 		return err
 	}
@@ -588,13 +619,16 @@ func copyFile(src, dst string) error {
 	return err
 }
 
-// copyDir menyalin direktori secara rekursif
+// copyDir menyalin direktori secara rekursif tanpa mengikuti symlink direktori
 func copyDir(src, dst string) error {
-	stat, err := os.Stat(src)
+	stat, err := os.Lstat(src)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dst, stat.Mode()); err != nil {
+	if stat.Mode()&os.ModeSymlink != 0 {
+		return copyFile(src, dst)
+	}
+	if err := os.MkdirAll(dst, stat.Mode().Perm()); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(src)
@@ -604,11 +638,21 @@ func copyDir(src, dst string) error {
 	for _, entry := range entries {
 		s := filepath.Join(src, entry.Name())
 		d := filepath.Join(dst, entry.Name())
-		if entry.IsDir() {
+		lst, lerr := os.Lstat(s)
+		if lerr != nil {
+			continue
+		}
+		if lst.Mode()&os.ModeSymlink != 0 {
+			if err := copyFile(s, d); err != nil {
+				return err
+			}
+			continue
+		}
+		if lst.IsDir() {
 			if err := copyDir(s, d); err != nil {
 				return err
 			}
-		} else {
+		} else if lst.Mode().IsRegular() {
 			if err := copyFile(s, d); err != nil {
 				return err
 			}
@@ -778,6 +822,10 @@ func (s *Server) handleCompressFiles(w http.ResponseWriter, r *http.Request) {
 				_, _ = zipWriter.Create(relPath)
 				return nil
 			}
+			// Lewati symlink dan berkas non-reguler saat kompresi ZIP agar arsip tidak menyerap berkas sensitif di luar folder
+			if !info.Mode().IsRegular() {
+				return nil
+			}
 
 			header, err := zip.FileInfoHeader(info)
 			if err != nil {
@@ -807,7 +855,7 @@ func (s *Server) handleCompressFiles(w http.ResponseWriter, r *http.Request) {
 	if user != nil {
 		uid = &user.ID
 	}
-	_ = s.store.RecordAudit(r.Context(), "file", "file.compress", zipFilePath, true, fmt.Sprintf("Kompresi zip: %s", zipNameClean), uid)
+	_ = s.store.RecordAudit(r.Context(), "user", "file.compress", zipFilePath, true, fmt.Sprintf("Kompresi zip: %s", zipNameClean), uid)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -974,7 +1022,7 @@ func (s *Server) handleSearchContent(w http.ResponseWriter, r *http.Request) {
 	const maxMatches = 50
 
 	_ = filepath.Walk(targetDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || len(matches) >= maxMatches {
+		if err != nil || info.IsDir() || !info.Mode().IsRegular() || len(matches) >= maxMatches {
 			return nil
 		}
 		if info.Size() > 2*1024*1024 {
@@ -991,7 +1039,7 @@ func (s *Server) handleSearchContent(w http.ResponseWriter, r *http.Request) {
 		}
 		defer f.Close()
 
-		scanner := bufio.NewScanner(f)
+		scanner := bufio.NewScanner(io.LimitReader(f, 2*1024*1024))
 		lineNum := 0
 		for scanner.Scan() {
 			lineNum++

@@ -48,7 +48,6 @@
   let ws: WebSocket | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let themeObserver: MutationObserver | null = null;
-  let lineBuffer = '';
   let destroyed = false;
 
   // Bangun tema xterm.js secara dinamis dari CSS design tokens agar konsisten di mode gelap & terang
@@ -190,25 +189,6 @@
     };
   }
 
-  // Lacak perintah satu baris yang diketik user untuk memperkaya riwayat persisten (Ctrl+R / History)
-  function trackTypedInput(data: string) {
-    for (const ch of data) {
-      if (ch === '\r' || ch === '\n') {
-        const cleaned = lineBuffer.trim();
-        if (cleaned.length > 0 && cleaned.length < 400) {
-          onCommandLine?.(cleaned);
-        }
-        lineBuffer = '';
-      } else if (ch === '\x7f' || ch === '\b') {
-        lineBuffer = lineBuffer.slice(0, -1);
-      } else if (ch === '\x03' || ch === '\x15') {
-        lineBuffer = '';
-      } else if (ch >= ' ' && ch <= '~') {
-        lineBuffer += ch;
-      }
-    }
-  }
-
   onMount(() => {
     if (!hostEl) return;
 
@@ -307,9 +287,9 @@
     });
 
     const encoder = new TextEncoder();
+    // Jangan rekam ketikan mentah PTY ke localStorage agar sandi sudo/mysql/ssh tidak pernah tersimpan di browser
     instance.onData((data) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      trackTypedInput(data);
       ws.send(encoder.encode(data));
     });
 

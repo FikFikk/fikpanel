@@ -136,10 +136,10 @@ func TestRenderTemplateComposeOverrides(t *testing.T) {
 	if !strings.Contains(rendered, "/www/wp_blog:/var/www/html") {
 		t.Errorf("override volume path tidak diterapkan:\n%s", rendered)
 	}
-	if !strings.Contains(rendered, "WORDPRESS_DB_PASSWORD: SuperSecretPassword99!") {
+	if !strings.Contains(rendered, `WORDPRESS_DB_PASSWORD: "SuperSecretPassword99!"`) {
 		t.Errorf("override env WORDPRESS_DB_PASSWORD tidak diterapkan:\n%s", rendered)
 	}
-	if !strings.Contains(rendered, "MYSQL_PASSWORD: SuperSecretPassword99!") {
+	if !strings.Contains(rendered, `MYSQL_PASSWORD: "SuperSecretPassword99!"`) {
 		t.Errorf("sinkronisasi env MYSQL_PASSWORD pada WordPress tidak diterapkan:\n%s", rendered)
 	}
 }

@@ -210,11 +210,21 @@ func (s *Server) handleTestAIProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiKey := strings.TrimSpace(req.APIKey)
-	// Jika ID dikirimkan dan APIKey kosong di form, gunakan API key yang tersimpan di database
+	// Hanya gunakan ulang API key tersimpan apabila base_url identik dengan provider terdaftar (cegah eksfiltrasi ke host arbitrer)
 	if apiKey == "" && req.ID > 0 {
 		existing, _ := s.store.GetAIProvider(r.Context(), req.ID)
 		if existing != nil {
-			apiKey = existing.APIKey
+			reqBase := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+			existBase := strings.TrimRight(strings.TrimSpace(existing.BaseURL), "/")
+			if reqBase == "" || strings.EqualFold(reqBase, existBase) {
+				apiKey = existing.APIKey
+				if reqBase == "" {
+					req.BaseURL = existing.BaseURL
+				}
+			} else {
+				http.Error(w, `{"error":"API key wajib diisi ulang saat mengganti Base URL provider"}`, http.StatusBadRequest)
+				return
+			}
 		}
 	}
 

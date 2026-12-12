@@ -844,12 +844,12 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); request mutasi waj
 | Field | Detail |
 |---|---|
 | Method + Endpoint | `POST /api/databases/webgui/sso` |
-| Auth Required | Yes (Cookie `panel_session`) |
+| Auth Required | Yes (Cookie `panel_session` + **Step-Up Vault Unlocked**) |
 | Headers | `Content-Type: application/json`, `X-Panel-Request: 1` |
 | Query Params | Tidak ada |
 | Request Body | `database` (string, opsional), `username` (string, opsional), `password` (string, opsional), `access_mode` (`"panel"` / `"domain"` / `"custom_port"`), `target_domain` (string, opsional mis. `"kostash.my.id"`), `custom_port` (int, opsional mis. 888) |
-| Response | HTTP 200 `{"ok": true, "installed": true, "access_mode": "panel", "url": "http://127.0.0.1:1405/phpmyadmin/index.php?route=/database/structure&db=...&user=...&sso_token=...", "token": "pma_sso_..."}` |
-| Notes | Menghasilkan token login otomatis sekali pakai (One-Click SSO) dengan parameter rute resmi phpMyAdmin 5. Mendukung mode domain situs (port 80/443), mode panel independen (`/phpmyadmin/index.php` pada port panel), atau port khusus. |
+| Response | HTTP 200 `{"ok": true, "installed": true, "access_mode": "panel", "url": "/pma/index.php?sso_token=...", "token": "..."}`; HTTP `423 Locked` jika Vault masih terkunci |
+| Notes | Menghasilkan token SSO acak 256-bit (`crypto/rand`) sekali pakai (berlaku 45 detik) khusus engine `mysql` tanpa meneruskan kredensial/parameter query mentah dan tanpa auto-provisioning diam-diam. |
 
 | Field | Detail |
 |---|---|
@@ -864,12 +864,12 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); request mutasi waj
 | Field | Detail |
 |---|---|
 | Method + Endpoint | `ALL /pma/` atau `ALL /phpmyadmin/` atau `ALL /phpMyAdmin/` |
-| Auth Required | Yes (Session cookie atau parameter query `sso_token`) |
+| Auth Required | Yes (**Wajib Cookie `panel_session` via `AuthMiddleware` & `IPAllowlistMiddleware`**) |
 | Headers | `Accept: text/html, application/json, text/css, */*` |
-| Query Params | `route` (string, mis. `/database/structure`), `db` (string, nama database), `user` (string, username database), `pma_username` (string), `sso_token` (string, token SSO) |
+| Query Params | `sso_token` (string, token SSO sekali pakai berlaku 45 detik) |
 | Request Body | Mendukung seluruh payload HTTP (GET, POST form submission login phpMyAdmin, AJAX query) |
-| Response | HTTP 200 Mengalirkan (proxying) dokumen HTML resmi, aset tema, CSS, skrip JavaScript, serta cookie sesi asli dari daemon phpMyAdmin fisik (`127.0.0.1:8885`). Mengembalikan HTTP 503 jika paket belum terpasang. |
-| Notes | Proxy transparan langsung ke daemon resmi phpMyAdmin tanpa mock/clone buatan. Menangani normalisasi casing folder Windows (`phpMyAdmin`) dan Linux (`phpmyadmin`), serta pemetaan cookie path otomatis. |
+| Response | HTTP 200 mengalirkan dokumen HTML/aset dari proses anak PHP built-in unprivileged (`www-data`) pada port loopback ephemeral milik FikPanel sendiri; HTTP `401 Unauthorized` bila belum login panel; HTTP `503` bila paket belum terpasang. |
+| Notes | Proxy menghapus cookie `panel_session` sebelum diteruskan ke upstream, membatasi `docRoot` khusus folder phpMyAdmin, serta menyerialisasi payload SSO via JSON escape aman anti-breakout `</script>`. |
 
 | Field | Detail |
 |---|---|
@@ -3411,12 +3411,12 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Field | Detail |
 |---|---|
 | Method + Endpoint | `GET /api/settings/backup/db`, `GET /api/settings/config/export`, `POST /api/settings/config/import` |
-| Auth Required | Yes (Cookie `panel_session`) |
+| Auth Required | Yes (Cookie `panel_session`; **`backup/db` wajib Step-Up Vault Unlocked**) |
 | Headers | `Content-Type: application/json`, `X-Panel-Request: 1` (untuk `POST import`) |
 | Query Params | Tidak ada |
 | Request Body | `import`: JSON profil hasil ekspor (`preferences`, `terminal_commands`, `webhooks`) |
-| Response | `backup/db`: attachment `.db` atomik (`VACUUM INTO`); `config/export`: attachment `.json`; `config/import`: HTTP 200 ringkasan jumlah item yang diimpor |
-| Notes | Ekspor JSON secara sengaja tidak menyertakan kata sandi, hash 2FA, sesi, ataupun kunci privat SSH/SSL demi keamanan migrasi antar-server. |
+| Response | `backup/db`: attachment `.db` atomik (`VACUUM INTO`, ditulis ke direktori sementara privat `0700`/`0600`) atau HTTP `423 Locked` jika Vault terkunci; `config/export`: attachment `.json`; `config/import`: HTTP 200 ringkasan jumlah item yang diimpor |
+| Notes | Master key enkripsi kredensial terminal disimpan terpisah di `.terminal.key` (`0600`) di luar berkas SQLite. Ekspor JSON secara sengaja tidak menyertakan kata sandi, hash 2FA, sesi, ataupun kunci privat SSH/SSL demi keamanan migrasi antar-server. |
 
 ---
 
@@ -3529,12 +3529,12 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Field | Detail |
 |---|---|
 | Method + Endpoint | `POST /mcp`, `GET /mcp`, `DELETE /mcp` |
-| Auth Required | Yes (Header `Authorization: Bearer fkp_<token>` atau `X-API-Key`) |
-| Headers | `Authorization: Bearer fkp_...`, `Content-Type: application/json`, `Accept: application/json, text/event-stream`, `Mcp-Session-Id` (otomatis oleh klien MCP) |
+| Auth Required | Yes (Header `Authorization: Bearer fkp_<token>` atau `X-API-Key` + `IPAllowlistMiddleware`) |
+| Headers | `Authorization: Bearer fkp_...`, `Content-Type: application/json`, `Accept: application/json, text/event-stream`, `Mcp-Session-Id` (terikat ke ID token & scope via `auth.TokenInfo`) |
 | Query Params | Tidak ada |
 | Request Body | JSON-RPC 2.0 MCP Streamable HTTP (`initialize`, `tools/list`, `tools/call`) |
-| Response | HTTP 200 JSON / SSE Streamable HTTP sesuai spesifikasi MCP 2025-03-26; HTTP 401 bila token tidak valid/dicabut; HTTP 429 rate-limit gagal auth |
-| Notes | Mengekspos **18 tools Read-Only** (`server_overview`, `list_sites`, `read_site_vhost`, `read_site_logs`, `read_site_app_log`, `nginx_status_and_logs`, `list_services`, `read_service_logs`, `list_pm2_processes`, `read_pm2_logs`, `list_docker_containers`, `read_docker_logs`, `list_databases`, `list_listening_ports`, `list_uptime_monitors`, `get_waf_summary`, `list_cron_jobs`, `list_audit_logs`) + 2 prompts untuk scope `readonly`, dan **+8 tools Operator** (`git_pull_site`, `restart_service`, `restart_pm2_process`, `restart_docker_container`, `test_and_reload_nginx`, `check_uptime_now`, `check_site_dns`, `block_waf_ip`) + prompt `deploy_and_verify` untuk scope `operator`. `GET /mcp` menonaktifkan `WriteTimeout` agar stream SSE panjang tidak terputus, seluruh output log disensor via `ai.RedactSecrets`, dan setiap panggilan tercatat di Audit Log. |
+| Response | HTTP 200 JSON / SSE Streamable HTTP sesuai spesifikasi MCP 2025-03-26; HTTP 401 bila token tidak valid/dicabut atau sesi tidak cocok token/scope; HTTP 429 rate-limit terpisah khusus MCP |
+| Notes | Mengekspos **18 tools Read-Only** + 2 prompts untuk scope `readonly`, dan **+8 tools Operator** + prompt `deploy_and_verify` untuk scope `operator`. `read_site_app_log` hanya mengizinkan berkas `.log` reguler di `storage/logs/` atau `logs/`, `restart_pm2_process` terverifikasi terhadap proses aktif, `list_docker_containers` & `list_cron_jobs` disensor melalui `ai.RedactSecrets`, `git_pull_site` dijalankan sebagai `www-data` tanpa menulis PAT ke disk, dan seluruh panggilan tercatat ke `audit_log` dengan `actor = "ai"`. |
 
 | Field | Detail |
 |---|---|
@@ -4068,7 +4068,7 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Query Params | Path param `{record_id}` |
 | Request Body | Tidak ada |
 | Response | `GET`: binary attachment; `DELETE`: HTTP 200 `{"ok": true, "message": "..."}` |
-| Notes | Melengkapi modul Backup & S3 Cloud (yang kini mendukung unggah AWS Signature v4 murni Go ke S3/MinIO/R2 dan pemangkasan retensi `keep_copies`). |
+| Notes | Melengkapi modul Backup & S3 Cloud (mendukung unggah AWS Signature v4 murni Go dengan proteksi anti-SSRF, pemangkasan retensi `keep_copies`, izin direktori/berkas `0700`/`0600`, dan penyamaran `s3_secret_key` pada seluruh respons GET/POST `/api/backups`). |
 
 ---
 
@@ -4193,7 +4193,7 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Perintah / Daemon | Frekuensi | Tujuan | Efek Samping |
 |---|---|---|---|
 | `srv.StartUptimeProber` | Setiap 15 detik (background ticker, maks 6 probe konkuren) | Mengevaluasi monitor Uptime & SSL yang sudah jatuh tempo berdasarkan `interval_sec`, memeriksa status HTTP/keyword/TLS peer cert/TCP port, dan menyiarkan alert Webhook (`DOWN`/`RECOVERED`/`SSL EXPIRING`) | Mencatat hasil ke `uptime_checks`, memperbarui ringkasan `uptime_monitors`, dan memangkas histori pemeriksaan > 7 hari |
-| `waf.LogWatcher.Start` | Setiap 4 detik (background daemon) + worker GeoIP asinkron | Memindai byte baru pada seluruh access log Nginx (`/var/log/nginx/*.access.log` & `/www/sites/*/logs/*.access.log`), mengklasifikasikan serangan terhadap kebijakan WAF & Virtual Patch aktif, menjaga cache agregasi 15 detik, dan memicu Auto-Ban penyerang berulang | Mengisi `waf_events` (deduplikasi 15 detik), memperbarui cache GeoIP secara non-blocking, dan menambahkan `ip_blacklist` (+ UFW opsional) bila ambang Auto-Ban terlampaui |
+| `waf.LogWatcher.Start` | Setiap 4 detik (background daemon) + worker GeoIP asinkron | Memindai byte baru pada berkas reguler access log Nginx root-owned (`/var/log/nginx/*.access.log`, batas baca 64 KB/baris & gzip 32 MB), mengklasifikasikan serangan terhadap kebijakan WAF & Virtual Patch aktif, menjaga cache agregasi 15 detik, dan memicu Auto-Ban penyerang berulang | Mengisi `waf_events` (deduplikasi 60 detik), memperbarui cache GeoIP secara non-blocking, dan menambahkan `ip_blacklist` (+ UFW opsional) bila ambang Auto-Ban terlampaui |
 | `fikpanel renew-ssl` (Default Cron Job) | Setiap hari pukul 02:00 (`0 2 * * *`) | Memindai seluruh domain dan memperpanjang sertifikat SSL Let's Encrypt / ACME (HTTP-01 maupun DNS-01) yang tersisa < 30 hari | Menulis sertifikat atomik, reload Nginx, mencatat output eksekusi ke `cron_logs` dan audit log `ssl.renew` |
 | `sites.RunRenewLoop` | Setiap 12 jam (sejak panel start & saat boot) | Memperpanjang sertifikat `issued` dengan sisa masa aktif < 30 hari via ACME HTTP-01 atau DNS-01 (mempertahankan `challenge_type` & `dns_provider` tersimpan) | Status sementara `pending`, file cert ditulis atomik, Nginx di-reload; audit `ssl.renew`; gagal = `failed` + `last_error` |
 | `nginx.RunWatchdog` | Setiap 1 menit (sejak panel start) | Bila setting `daemon=true` dan Nginx mati, jalankan ulang setelah lolos `nginx -t` | Nginx otomatis start; dihentikan saat panel shutdown (context dibatalkan) |

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -48,6 +50,19 @@ func Open(dbPath string) (*Store, error) {
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("gagal menjalankan migrasi database: %w", err)
+	}
+
+	// Ketatkan izin berkas database SQLite beserta WAL/SHM dan direktori data agar tidak world-readable oleh tenant situs
+	if dbPath != "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		dir := filepath.Dir(dbPath)
+		if dir != "" && dir != "." && dir != "/" && dir != os.TempDir() {
+			_ = os.Chmod(dir, 0o700)
+		}
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if _, stErr := os.Stat(p); stErr == nil {
+				_ = os.Chmod(p, 0o600)
+			}
+		}
 	}
 
 	return s, nil
