@@ -22,22 +22,24 @@ import (
 	"strings"
 	"time"
 
+	"fikpanel/internal/sites"
 	"fikpanel/internal/store"
 )
 
-// fullRuntimeExecEnv menyusun variabel environment aman untuk build & eksekusi PHP, Node, Go, dan Python sebagai www-data
+// fullRuntimeExecEnv menyusun variabel environment aman untuk build & eksekusi PHP, Node, Go, dan Python
+// tanpa mewariskan rahasia environment daemon root
 func fullRuntimeExecEnv() []string {
-	return append(os.Environ(),
-		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/www/.local/bin:/var/www/.bun/bin",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new",
-		"COMPOSER_MEMORY_LIMIT=-1",
-		"NODE_OPTIONS=--max-old-space-size=768",
-		"CI=true",
-		"HOME=/var/www",
-		"GOPATH=/var/www/go",
-		"GOCACHE=/var/www/.cache/go-build",
-	)
+	env := sanitizeSiteExecEnv(os.Environ())
+	env = setEnvOverride(env, "PATH", "/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/www/.local/bin:/var/www/.bun/bin")
+	env = setEnvOverride(env, "GIT_TERMINAL_PROMPT", "0")
+	env = setEnvOverride(env, "GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=accept-new")
+	env = setEnvOverride(env, "COMPOSER_MEMORY_LIMIT", "-1")
+	env = setEnvOverride(env, "NODE_OPTIONS", "--max-old-space-size=768")
+	env = setEnvOverride(env, "CI", "true")
+	env = setEnvOverride(env, "HOME", "/var/www")
+	env = setEnvOverride(env, "GOPATH", "/var/www/go")
+	env = setEnvOverride(env, "GOCACHE", "/var/www/.cache/go-build")
+	return env
 }
 
 // siteSystemdSlug menghasilkan pengenal aman huruf kecil dan tanda hubung untuk nama unit systemd
@@ -1303,15 +1305,19 @@ func (s *Server) provisionRealDeployTemplate(ctx context.Context, site *store.Si
 		phpBin := resolvePHPBinary(site.PHPVersion)
 		compCmd := resolveComposerCommand(phpBin)
 
-		// Hapus placeholder index agar create-project berjalan di direktori kosong
+		// Hapus placeholder index agar create-project berjalan di direktori kosong milik pengguna situs
 		_ = os.RemoveAll(projectDir)
 		_ = os.MkdirAll(projectDir, 0o755)
+		if runtime.GOOS != "windows" {
+			_ = sites.ApplySitePermissions(ctx, site.Domain, projectDir)
+		}
 
 		bctx, cancel := context.WithTimeout(ctx, 240*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(bctx, "sh", "-c", fmt.Sprintf("%s create-project --no-interaction --prefer-dist laravel/laravel .", compCmd))
 		cmd.Dir = projectDir
 		cmd.Env = execEnv
+		configureSiteCmdForSite(cmd, site.Domain)
 		out, err := cmd.CombinedOutput()
 		appendLog("composer create-project laravel/laravel", string(out))
 		if err != nil {
@@ -1330,12 +1336,16 @@ func (s *Server) provisionRealDeployTemplate(ctx context.Context, site *store.Si
 		appURL := resolveAppURL(ctx, site, false)
 		envContent := fmt.Sprintf("APP_NAME=%s\nAPP_ENV=production\nAPP_KEY=%s\nAPP_DEBUG=false\nAPP_URL=%s\nSESSION_DRIVER=file\nSESSION_COOKIE=%s\nCACHE_STORE=file\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=%s\nDB_USERNAME=%s\nDB_PASSWORD=%s\n",
 			quoteEnvValue(site.Domain), appKey, appURL, cookieName, dbName, dbUser, quoteEnvValue(dbPass))
-		_ = os.WriteFile(filepath.Join(projectDir, ".env"), []byte(envContent), 0o640)
+		_ = writeFileAtomicNoSymlink(filepath.Join(projectDir, ".env"), []byte(envContent), 0o640)
+		if runtime.GOOS != "windows" {
+			_ = sites.ApplySitePermissions(ctx, site.Domain, projectDir)
+		}
 
 		updateSiteDeployProgress(site.Domain, 78, "migrate", "Menjalankan migrasi database & storage:link Laravel...")
 		migCmd := exec.CommandContext(bctx, "sh", "-c", fmt.Sprintf("(%s artisan migrate --force || true) && (%s artisan storage:link --force || true) && (%s artisan optimize || true)", phpBin, phpBin, phpBin))
 		migCmd.Dir = projectDir
 		migCmd.Env = execEnv
+		configureSiteCmdForSite(migCmd, site.Domain)
 		mOut, _ := migCmd.CombinedOutput()
 		appendLog("artisan migrate & optimize", string(mOut))
 
@@ -1344,7 +1354,7 @@ func (s *Server) provisionRealDeployTemplate(ctx context.Context, site *store.Si
 		_ = s.store.UpdateSite(ctx, site)
 		_ = s.sites.Apply(ctx, site, "")
 		fixSiteWebPermissions(ctx, projectDir, site)
-		_ = os.WriteFile(filepath.Join(projectDir, "fikpanel-deploy.log"), []byte(logBuf.String()), 0o640)
+		_ = writeFileAtomicNoSymlink(filepath.Join(projectDir, "fikpanel-deploy.log"), []byte(logBuf.String()), 0o600)
 
 	case "wordpress":
 		// WordPress meletakkan index.php langsung di root proyek (bukan /public)
@@ -1557,7 +1567,7 @@ def index():
 	}
 
 	if notes != nil && logBuf.Len() > 0 {
-		_ = os.WriteFile(filepath.Join(projectDir, "fikpanel-deploy.log"), []byte(logBuf.String()), 0o640)
+		_ = writeFileAtomicNoSymlink(filepath.Join(projectDir, "fikpanel-deploy.log"), []byte(logBuf.String()), 0o600)
 	}
 	return nil
 }

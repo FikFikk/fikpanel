@@ -148,11 +148,33 @@ func TestAtRestSecretEncryptionAndMigration(t *testing.T) {
 		t.Fatalf("GetSetting(github_token) = %q, %v; ingin %q", gotGH, err, ghToken)
 	}
 
+	// 7b. Uji enkripsi system_webhooks.webhook_url (token Telegram / webhook Discord)
+	tgURL := "tg://998877:AAExampleTelegramBotSecretToken@123456789"
+	hookID, err := st.CreateWebhook(ctx, &SystemWebhook{
+		Name: "Alert Telegram", Channel: "telegram", WebhookURL: tgURL, NotifyOnHighCPU: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhook gagal: %v", err)
+	}
+	var rawWebhookURL string
+	if err := st.DB().QueryRowContext(ctx, `SELECT webhook_url FROM system_webhooks WHERE id = ?`, hookID).Scan(&rawWebhookURL); err != nil {
+		t.Fatalf("query mentah system_webhooks gagal: %v", err)
+	}
+	if !IsSecretEncrypted(rawWebhookURL) || strings.Contains(rawWebhookURL, "AAExampleTelegramBotSecretToken") {
+		t.Errorf("system_webhooks.webhook_url tidak terenkripsi di disk: %q", rawWebhookURL)
+	}
+	gotHook, err := st.GetWebhook(ctx, hookID)
+	if err != nil || gotHook.WebhookURL != tgURL {
+		t.Fatalf("GetWebhook = %q, %v; ingin %q", gotHook.WebhookURL, err, tgURL)
+	}
+
 	// 8. Uji migrasi otomatis plaintext lawas saat store dibuka kembali
 	legacyPass := "LegacyPlaintextPass!99"
 	legacyToken := "ghp_LegacyPlaintextToken999"
+	legacyHook := "https://discord.com/api/webhooks/111/LegacyDiscordSecret999"
 	_, _ = st.DB().ExecContext(ctx, `INSERT INTO databases (engine, name, username, password, location, created_at) VALUES ('mysql', 'legacy_db', 'legacy_u', ?, 'localhost', 1)`, legacyPass)
 	_, _ = st.DB().ExecContext(ctx, `INSERT OR REPLACE INTO settings (key, value) VALUES ('telegram_bot_token', ?)`, legacyToken)
+	_, _ = st.DB().ExecContext(ctx, `INSERT INTO system_webhooks (name, channel, webhook_url, created_at) VALUES ('Legacy Discord', 'discord', ?, 1)`, legacyHook)
 	_ = st.Close()
 
 	st2, err := Open(dbPath)
@@ -161,14 +183,18 @@ func TestAtRestSecretEncryptionAndMigration(t *testing.T) {
 	}
 	defer st2.Close()
 
-	var migratedDBPass, migratedTG string
+	var migratedDBPass, migratedTG, migratedHook string
 	_ = st2.DB().QueryRowContext(ctx, `SELECT password FROM databases WHERE name = 'legacy_db'`).Scan(&migratedDBPass)
 	_ = st2.DB().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'telegram_bot_token'`).Scan(&migratedTG)
+	_ = st2.DB().QueryRowContext(ctx, `SELECT webhook_url FROM system_webhooks WHERE name = 'Legacy Discord'`).Scan(&migratedHook)
 	if !IsSecretEncrypted(migratedDBPass) || strings.Contains(migratedDBPass, legacyPass) {
 		t.Errorf("migrasi otomatis legacy databases.password gagal: %q", migratedDBPass)
 	}
 	if !IsSecretEncrypted(migratedTG) || strings.Contains(migratedTG, legacyToken) {
 		t.Errorf("migrasi otomatis legacy telegram_bot_token gagal: %q", migratedTG)
+	}
+	if !IsSecretEncrypted(migratedHook) || strings.Contains(migratedHook, "LegacyDiscordSecret999") {
+		t.Errorf("migrasi otomatis legacy system_webhooks.webhook_url gagal: %q", migratedHook)
 	}
 	gotLegacyDB, err := st2.GetDatabaseByName(ctx, "mysql", "legacy_db")
 	if err != nil || gotLegacyDB.Password != legacyPass {
@@ -177,5 +203,19 @@ func TestAtRestSecretEncryptionAndMigration(t *testing.T) {
 	gotLegacyTG, err := st2.GetSetting(ctx, "telegram_bot_token")
 	if err != nil || gotLegacyTG != legacyToken {
 		t.Fatalf("dekripsi pasca-migrasi telegram_bot_token = %q, %v; ingin %q", gotLegacyTG, err, legacyToken)
+	}
+	hooksAfter, err := st2.ListWebhooks(ctx)
+	if err != nil {
+		t.Fatalf("ListWebhooks pasca-migrasi gagal: %v", err)
+	}
+	foundLegacyHook := false
+	for _, h := range hooksAfter {
+		if h.Name == "Legacy Discord" && h.WebhookURL == legacyHook {
+			foundLegacyHook = true
+			break
+		}
+	}
+	if !foundLegacyHook {
+		t.Fatalf("dekripsi pasca-migrasi system_webhooks.webhook_url gagal menemukan %q", legacyHook)
 	}
 }

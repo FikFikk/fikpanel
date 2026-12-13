@@ -942,7 +942,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 		envPath := filepath.Join(projectDir, ".env")
 		envBackup, envErr := readRegularFileNoSymlink(envPath, 2*1024*1024)
 
-		execEnv := append(os.Environ(),
+		execEnv := append(sanitizeSiteExecEnv(os.Environ()),
 			"GIT_TERMINAL_PROMPT=0",
 			"GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new",
 			"HOME=/var/www",

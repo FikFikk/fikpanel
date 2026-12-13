@@ -1004,7 +1004,7 @@ func (s *Server) handleOptimizeLaravelSite(w http.ResponseWriter, r *http.Reques
 	defer cancel()
 
 	phpBin := resolvePHPBinary(site.PHPVersion)
-	execEnv := append(os.Environ(),
+	execEnv := append(sanitizeSiteExecEnv(os.Environ()),
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"COMPOSER_ALLOW_SUPERUSER=1",
 	)

@@ -214,6 +214,9 @@ func (c *Client) GetConfig(ctx context.Context) (*Config, error) {
 	}
 	if dec, decErr := c.store.DecryptSecret(token); decErr == nil {
 		token = dec
+	} else {
+		// Fail-closed: kosongkan token bila dekripsi gagal agar ciphertext mentah tidak bocor ke UI
+		token = ""
 	}
 
 	masked := ""
@@ -245,10 +248,11 @@ func (c *Client) getCredentials(ctx context.Context) (token string, email string
 	if err != nil {
 		return "", "", fmt.Errorf("Cloudflare belum terhubung atau API token tidak ditemukan")
 	}
-	if dec, decErr := c.store.DecryptSecret(token); decErr == nil {
-		token = dec
+	dec, decErr := c.store.DecryptSecret(token)
+	if decErr != nil {
+		return "", "", fmt.Errorf("gagal mendekripsi API token Cloudflare (periksa master key .panel.key): %w", decErr)
 	}
-	return strings.TrimSpace(token), strings.TrimSpace(email), nil
+	return strings.TrimSpace(dec), strings.TrimSpace(email), nil
 }
 
 // applyAuthHeaders menyetel header autentikasi Cloudflare (mendukung API Token Bearer maupun Global API Key + Email)

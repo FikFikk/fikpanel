@@ -229,6 +229,7 @@ func (c *Client) resolveLatestTagAPI(ctx context.Context) (string, error) {
 	baseClient := c.clientForAttempt(1) // utamakan IPv4 untuk fallback
 	apiClient := *baseClient
 	apiClient.Timeout = 20 * time.Second
+	c.applyReleaseRedirectPolicy(&apiClient, c.APIBaseURL)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.APIBaseURL, "/")+"/repos/"+c.Repo+"/releases/latest", nil)
 	if err != nil {
@@ -364,6 +365,7 @@ func (c *Client) listReleasesAtom(ctx context.Context) ([]ReleaseItem, error) {
 		baseClient := c.clientForAttempt(attempt)
 		atomClient := *baseClient
 		atomClient.Timeout = 20 * time.Second
+		c.applyReleaseRedirectPolicy(&atomClient, c.BaseURL)
 
 		feedURL := strings.TrimRight(c.BaseURL, "/") + "/" + c.Repo + "/releases.atom"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
@@ -409,6 +411,7 @@ func (c *Client) listReleasesAPI(ctx context.Context, perPage int) ([]ReleaseIte
 	baseClient := c.clientForAttempt(1)
 	apiClient := *baseClient
 	apiClient.Timeout = 15 * time.Second
+	c.applyReleaseRedirectPolicy(&apiClient, c.APIBaseURL)
 
 	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=%d", strings.TrimRight(c.APIBaseURL, "/"), c.Repo, perPage)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -528,6 +531,26 @@ func isAllowedReleaseHost(target *url.URL, baseURL string) bool {
 	return false
 }
 
+// applyReleaseRedirectPolicy membatasi redirect maksimum 5 hop ke host GitHub/baseURL yang diizinkan
+// serta mencabut header Authorization apabila tujuan redirect berpindah origin agar token tidak bocor
+func (c *Client) applyReleaseRedirectPolicy(client *http.Client, allowedBase string) {
+	client.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("terlalu banyak redirect pada permintaan rilis")
+		}
+		if !isAllowedReleaseHost(nextReq.URL, allowedBase) {
+			return fmt.Errorf("redirect rilis ke host tidak diizinkan ditolak: %s", nextReq.URL.Redacted())
+		}
+		if len(via) > 0 && via[0].URL != nil {
+			orig := via[0].URL
+			if !strings.EqualFold(orig.Scheme, nextReq.URL.Scheme) || !strings.EqualFold(orig.Host, nextReq.URL.Host) {
+				nextReq.Header.Del("Authorization")
+			}
+		}
+		return nil
+	}
+}
+
 func (c *Client) downloadOnce(ctx context.Context, attempt int, tag, asset, dst string, maxBytes int64) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.DownloadURL(tag, asset), nil)
 	if err != nil {
@@ -538,15 +561,7 @@ func (c *Client) downloadOnce(ctx context.Context, attempt int, tag, asset, dst 
 	// Salin klien HTTP dan terapkan validasi redirect ketat khusus HTTPS + domain rilis resmi GitHub
 	baseClient := c.clientForAttempt(attempt)
 	dlClient := *baseClient
-	dlClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return fmt.Errorf("terlalu banyak redirect unduhan rilis")
-		}
-		if !isAllowedReleaseHost(nextReq.URL, c.BaseURL) {
-			return fmt.Errorf("redirect unduhan ke host tidak diizinkan ditolak: %s", nextReq.URL.Redacted())
-		}
-		return nil
-	}
+	c.applyReleaseRedirectPolicy(&dlClient, c.BaseURL)
 
 	resp, err := dlClient.Do(req)
 	if err != nil {

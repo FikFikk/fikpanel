@@ -42,14 +42,28 @@ func TestSiteUnixUserDeterminismAndBounds(t *testing.T) {
 }
 
 func TestIsSharedSystemRoot(t *testing.T) {
-	for _, shared := range []string{"/", "/var/www", "/var/www/html", "/home/fikpanel", "/home/fikpanel/web", "/www/wwwroot"} {
+	for _, shared := range []string{
+		"/", "/var/www", "/var/www/html", "/home/fikpanel", "/home/fikpanel/web", "/www/wwwroot",
+		"/opt/fikpanel", "/opt/fikpanel/data", "/var/lib/fikpanel", "/var/lib/fikpanel/site-homes",
+		"/var/lib/panel/data", "/etc/fikpanel", "/etc/nginx/conf.d", "/root/.ssh", "/usr/local/bin", "/run/php",
+	} {
 		if !IsSharedSystemRoot(shared) {
 			t.Errorf("IsSharedSystemRoot(%q) seharusnya true", shared)
+		}
+	}
+	for _, protected := range []string{
+		"/opt/fikpanel/data", "/var/lib/fikpanel/site-homes", "/var/lib/panel", "/etc/nginx", "/root/.ssh", "/usr/share",
+	} {
+		if _, err := ValidateRootPath(protected); err == nil {
+			t.Errorf("ValidateRootPath(%q) seharusnya menolak direktori sistem/panel terproteksi", protected)
 		}
 	}
 	for _, dedicated := range []string{"/home/fikpanel/web/app.example.com", "/var/www/toko.id", "/www/wwwroot/blog.my.id"} {
 		if IsSharedSystemRoot(dedicated) {
 			t.Errorf("IsSharedSystemRoot(%q) seharusnya false", dedicated)
+		}
+		if _, err := ValidateRootPath(dedicated); err != nil {
+			t.Errorf("ValidateRootPath(%q) seharusnya menerima direktori situs sah: %v", dedicated, err)
 		}
 	}
 }

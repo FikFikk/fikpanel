@@ -83,17 +83,18 @@ func ProjectDirForSite(site *store.Site) string {
 	return dir
 }
 
-// IsSharedSystemRoot menolak penguncian kepemilikan pada direktori sistem bersama agar tidak memutus situs lain
+// IsSharedSystemRoot menolak penguncian kepemilikan pada direktori sistem bersama
+// atau subdirektori sistem/data internal FikPanel agar tidak memutus situs lain maupun membocorkan kunci panel
 func IsSharedSystemRoot(dir string) bool {
 	clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(dir)))
 	switch clean {
 	case "", ".", "/", "/var", "/var/www", "/var/www/html",
 		"/home", "/home/fikpanel", "/home/fikpanel/web", "/home/fikpanel/static",
 		"/home/fikpanel/node", "/home/fikpanel/go", "/home/fikpanel/python",
-		"/www", "/www/wwwroot", "/etc", "/usr", "/tmp", "/root":
+		"/www", "/www/wwwroot", "/tmp":
 		return true
 	}
-	return false
+	return isProtectedSystemPrefix(clean)
 }
 
 // SiteUserExists memeriksa apakah pengguna Unix terisolasi milik domain sudah terdaftar di sistem operasi
@@ -224,8 +225,17 @@ func ApplySitePermissions(ctx context.Context, domain, projectDir string) error 
 		return &ValidationError{Msg: fmt.Sprintf("direktori sistem bersama %s tidak dapat dikunci ke satu situs; pindahkan proyek ke folder khusus domain terlebih dahulu", proj)}
 	}
 	st, err := os.Lstat(proj)
-	if err != nil || !st.IsDir() {
+	if err != nil {
 		return nil
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return &ValidationError{Msg: fmt.Sprintf("direktori proyek %s tidak boleh berupa symlink", proj)}
+	}
+	if !st.IsDir() {
+		return nil
+	}
+	if realProj, evalErr := filepath.EvalSymlinks(proj); evalErr == nil && IsSharedSystemRoot(realProj) {
+		return &ValidationError{Msg: fmt.Sprintf("jalur kanonik direktori proyek %s mengarah ke direktori sistem terproteksi", realProj)}
 	}
 
 	siteUser := SiteUnixUser(domain)

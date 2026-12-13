@@ -16,7 +16,7 @@
   let {
     current,
     open,
-    version = "0.7.15",
+    version = "0.7.16",
     onNavigate,
     onPrefetch,
     onLogout,

@@ -129,6 +129,7 @@ func (s *Store) ListWebhooks(ctx context.Context) ([]SystemWebhook, error) {
 		if err := rows.Scan(&w.ID, &w.Name, &w.Channel, &w.WebhookURL, &c, &r, &b, &ssl, &w.CreatedAt); err != nil {
 			return nil, err
 		}
+		w.WebhookURL = s.decryptOrFallback(w.WebhookURL)
 		w.NotifyOnHighCPU = c == 1
 		w.NotifyOnHighRAM = r == 1
 		w.NotifyOnBackup = b == 1
@@ -157,8 +158,12 @@ func (s *Store) CreateWebhook(ctx context.Context, w *SystemWebhook) (int64, err
 		ssl = 1
 	}
 
+	encURL, encErr := s.EncryptSecret(w.WebhookURL)
+	if encErr != nil {
+		return 0, fmt.Errorf("enkripsi webhook URL: %w", encErr)
+	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO system_webhooks (name, channel, webhook_url, notify_on_high_cpu, notify_on_high_ram, notify_on_backup, notify_on_ssl_expiry, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.Name, w.Channel, w.WebhookURL, c, r, b, ssl, now)
+		w.Name, w.Channel, encURL, c, r, b, ssl, now)
 	if err != nil {
 		return 0, fmt.Errorf("create webhook: %w", err)
 	}
@@ -178,6 +183,7 @@ func (s *Store) GetWebhook(ctx context.Context, id int64) (*SystemWebhook, error
 	if err := row.Scan(&w.ID, &w.Name, &w.Channel, &w.WebhookURL, &c, &r, &b, &ssl, &w.CreatedAt); err != nil {
 		return nil, err
 	}
+	w.WebhookURL = s.decryptOrFallback(w.WebhookURL)
 	w.NotifyOnHighCPU = c == 1
 	w.NotifyOnHighRAM = r == 1
 	w.NotifyOnBackup = b == 1
@@ -200,8 +206,12 @@ func (s *Store) UpdateWebhook(ctx context.Context, w *SystemWebhook) error {
 	if w.NotifyOnSSLExpiry {
 		ssl = 1
 	}
+	encURL, encErr := s.EncryptSecret(w.WebhookURL)
+	if encErr != nil {
+		return fmt.Errorf("enkripsi webhook URL: %w", encErr)
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE system_webhooks SET name = ?, channel = ?, webhook_url = ?, notify_on_high_cpu = ?, notify_on_high_ram = ?, notify_on_backup = ?, notify_on_ssl_expiry = ? WHERE id = ?`,
-		w.Name, w.Channel, w.WebhookURL, c, r, b, ssl, w.ID)
+		w.Name, w.Channel, encURL, c, r, b, ssl, w.ID)
 	if err != nil {
 		return fmt.Errorf("update webhook: %w", err)
 	}

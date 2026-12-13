@@ -2657,7 +2657,7 @@
                     {t("settings.system.panel_version")}
                   </span>
                   <span class="badge badge--info mono">
-                    v{sysInfo?.version || overview?.system?.version || "0.7.15"}
+                    v{sysInfo?.version || overview?.system?.version || "0.7.16"}
                   </span>
                 </div>
               </div>

@@ -276,3 +276,104 @@ func TestLogoutRecordsAuditLog(t *testing.T) {
 		t.Fatalf("event audit auth.logout tidak ditemukan setelah logout")
 	}
 }
+
+func TestSanitizeSiteExecEnvStripsDaemonSecrets(t *testing.T) {
+	dirty := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/var/www",
+		"LC_ALL=C.UTF-8",
+		"COMPOSER_MEMORY_LIMIT=-1",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
+		"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic xxx",
+		"FIK_ADMIN_EMAIL=admin@example.com",
+		"GITHUB_TOKEN=ghp_daemon_super_secret",
+		"GH_TOKEN=ghp_secondary_secret",
+		"CLOUDFLARE_API_TOKEN=cf_secret_token",
+		"AWS_SECRET_ACCESS_KEY=aws_secret_999",
+		"FIKPANEL_MASTER_KEY=deadbeef",
+		"OPENAI_API_KEY=sk-secret-openai",
+		"DATABASE_URL=mysql://root:pass@127.0.0.1/panel",
+	}
+
+	clean := sanitizeSiteExecEnv(dirty)
+	joined := strings.Join(clean, "\n")
+
+	for _, forbidden := range []string{
+		"GITHUB_TOKEN=", "GH_TOKEN=", "CLOUDFLARE_API_TOKEN=",
+		"AWS_SECRET_ACCESS_KEY=", "FIKPANEL_MASTER_KEY=", "OPENAI_API_KEY=", "DATABASE_URL=",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("rahasia daemon %s seharusnya disaring oleh sanitizeSiteExecEnv", forbidden)
+		}
+	}
+	for _, allowed := range []string{
+		"PATH=/usr/bin:/bin", "HOME=/var/www", "LC_ALL=C.UTF-8",
+		"COMPOSER_MEMORY_LIMIT=-1", "GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=", "GIT_CONFIG_VALUE_0=", "FIK_ADMIN_EMAIL=admin@example.com",
+	} {
+		if !strings.Contains(joined, allowed) {
+			t.Errorf("variabel build sah %s seharusnya dipertahankan oleh sanitizeSiteExecEnv", allowed)
+		}
+	}
+}
+
+func TestExportPanelConfigRedactsWebhooksWhenVaultLocked(t *testing.T) {
+	srv, cookie, cleanup := newTestHardenedServer(t)
+	defer cleanup()
+
+	secretHookURL := "tg://123456:SuperSecretTelegramBotToken@987654321"
+	if _, err := srv.store.CreateWebhook(t.Context(), &store.SystemWebhook{
+		Name:            "Notif Telegram",
+		Channel:         "telegram",
+		WebhookURL:      secretHookURL,
+		NotifyOnHighCPU: true,
+	}); err != nil {
+		t.Fatalf("gagal membuat webhook uji: %v", err)
+	}
+
+	// 1. Saat Vault terkunci, export konfigurasi wajib menyembunyikan webhook_url sensitif
+	reqLocked := httptest.NewRequest(http.MethodGet, "/api/settings/config/export", nil)
+	reqLocked.AddCookie(cookie)
+	wLocked := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wLocked, reqLocked)
+	if wLocked.Code != http.StatusOK {
+		t.Fatalf("export saat Vault terkunci gagal: %d", wLocked.Code)
+	}
+	if strings.Contains(wLocked.Body.String(), "SuperSecretTelegramBotToken") {
+		t.Fatalf("export konfigurasi tidak boleh membocorkan token webhook saat Vault terkunci")
+	}
+	var lockedBundle panelConfigExportBundle
+	if err := json.Unmarshal(wLocked.Body.Bytes(), &lockedBundle); err != nil {
+		t.Fatalf("gagal decode bundle terkunci: %v", err)
+	}
+	if !lockedBundle.WebhooksRedacted || len(lockedBundle.Webhooks) != 1 || lockedBundle.Webhooks[0].WebhookURL != "" {
+		t.Fatalf("bundle terkunci seharusnya menandai webhooks_redacted=true dengan webhook_url kosong: %+v", lockedBundle)
+	}
+
+	// 2. Setelah Vault dibuka, export konfigurasi mengembalikan URL webhook utuh untuk keperluan backup/migrasi
+	reqUnlock := httptest.NewRequest(http.MethodPost, "/api/auth/vault/unlock/password", bytes.NewBufferString(`{"password":"Rahasia123!"}`))
+	reqUnlock.Header.Set("Content-Type", "application/json")
+	reqUnlock.Header.Set("X-Panel-Request", "1")
+	reqUnlock.AddCookie(cookie)
+	wUnlock := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wUnlock, reqUnlock)
+	if wUnlock.Code != http.StatusOK {
+		t.Fatalf("unlock Vault gagal: %d %s", wUnlock.Code, wUnlock.Body.String())
+	}
+
+	reqOpen := httptest.NewRequest(http.MethodGet, "/api/settings/config/export", nil)
+	reqOpen.AddCookie(cookie)
+	wOpen := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wOpen, reqOpen)
+	if wOpen.Code != http.StatusOK {
+		t.Fatalf("export saat Vault terbuka gagal: %d", wOpen.Code)
+	}
+	var openBundle panelConfigExportBundle
+	if err := json.Unmarshal(wOpen.Body.Bytes(), &openBundle); err != nil {
+		t.Fatalf("gagal decode bundle terbuka: %v", err)
+	}
+	if openBundle.WebhooksRedacted || len(openBundle.Webhooks) != 1 || openBundle.Webhooks[0].WebhookURL != secretHookURL {
+		t.Fatalf("bundle pasca-unlock seharusnya menyertakan URL webhook penuh: %+v", openBundle)
+	}
+}

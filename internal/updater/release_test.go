@@ -178,3 +178,48 @@ func TestListReleasesAtomPrimaryAndRateLimitFallback(t *testing.T) {
 		t.Fatalf("ResolveLatestTag Atom fallback gagal: tag=%q err=%v", tag, err)
 	}
 }
+
+func TestReleaseRedirectAllowlistAndAuthStripping(t *testing.T) {
+	// 1. Server redirect ke host eksternal tak diizinkan wajib ditolak oleh listReleasesAtom dan listReleasesAPI
+	evilRedirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/releases.atom", http.StatusFound)
+	}))
+	defer evilRedirectSrv.Close()
+
+	cli := NewClient("test-updater")
+	cli.BaseURL = evilRedirectSrv.URL
+	cli.APIBaseURL = evilRedirectSrv.URL
+	cli.Token = "ghp_secret_should_never_leak"
+	cli.HTTP = evilRedirectSrv.Client()
+	cli.IPv4HTTP = evilRedirectSrv.Client()
+	cli.RetryDelay = 5 * time.Millisecond
+
+	if _, err := cli.listReleasesAtom(context.Background()); err == nil {
+		t.Fatalf("listReleasesAtom seharusnya menolak redirect ke host eksternal tidak diizinkan")
+	}
+	if _, err := cli.listReleasesAPI(context.Background(), 10); err == nil {
+		t.Fatalf("listReleasesAPI seharusnya menolak redirect ke host eksternal tidak diizinkan")
+	}
+
+	// 2. Uji kebijakan redirect lintas origin antar domain resmi GitHub: Authorization wajib dicabut
+	var hc http.Client
+	cli.applyReleaseRedirectPolicy(&hc, releaseAPIBaseURL)
+
+	origReq, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/FikFikk/fikpanel/releases", nil)
+	origReq.Header.Set("Authorization", "Bearer ghp_secret")
+
+	crossReq, _ := http.NewRequest(http.MethodGet, "https://objects.githubusercontent.com/asset", nil)
+	crossReq.Header.Set("Authorization", "Bearer ghp_secret")
+	if err := hc.CheckRedirect(crossReq, []*http.Request{origReq}); err != nil {
+		t.Fatalf("redirect ke objects.githubusercontent.com seharusnya diizinkan: %v", err)
+	}
+	if crossReq.Header.Get("Authorization") != "" {
+		t.Fatalf("header Authorization wajib dicabut pada redirect lintas origin")
+	}
+
+	// 3. Redirect ke host non-GitHub atau skema HTTP downgrade wajib ditolak
+	downgradeReq, _ := http.NewRequest(http.MethodGet, "http://github.com/FikFikk/fikpanel/releases.atom", nil)
+	if err := hc.CheckRedirect(downgradeReq, []*http.Request{origReq}); err == nil {
+		t.Fatalf("downgrade skema HTTP seharusnya ditolak oleh applyReleaseRedirectPolicy")
+	}
+}

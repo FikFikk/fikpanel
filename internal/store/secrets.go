@@ -246,8 +246,13 @@ func (s *Store) migratePlaintextSecrets(ctx context.Context) {
 		`SELECT id, api_token FROM cloudflare_configs WHERE api_token IS NOT NULL AND api_token != ''`,
 		`UPDATE cloudflare_configs SET api_token = ? WHERE id = ?`,
 	)
+	// 6. system_webhooks.webhook_url (menyimpan token bot Telegram dan rahasia webhook Discord)
+	encryptIntKeyed(
+		`SELECT id, webhook_url FROM system_webhooks WHERE webhook_url IS NOT NULL AND webhook_url != ''`,
+		`UPDATE system_webhooks SET webhook_url = ? WHERE id = ?`,
+	)
 
-	// 6. acme_dns_providers.credentials_json (kunci primer teks)
+	// 7. acme_dns_providers.credentials_json (kunci primer teks)
 	if rows, err := s.db.QueryContext(ctx, `SELECT provider, credentials_json FROM acme_dns_providers WHERE credentials_json IS NOT NULL AND credentials_json != ''`); err == nil {
 		type strPair struct{ k, v string }
 		var pending []strPair
@@ -265,7 +270,7 @@ func (s *Store) migratePlaintextSecrets(ctx context.Context) {
 		}
 	}
 
-	// 7. settings.value untuk kunci sensitif (github_token, docker.registries, dll.)
+	// 8. settings.value untuk kunci sensitif (github_token, docker.registries, dll.)
 	if rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings WHERE value IS NOT NULL AND value != ''`); err == nil {
 		type strPair struct{ k, v string }
 		var pending []strPair

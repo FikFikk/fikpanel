@@ -139,7 +139,7 @@ func NewModel(cfg Config, st *store.Store) Model {
 		cfg.RefreshInterval = 2 * time.Second
 	}
 	if cfg.Version == "" {
-		cfg.Version = "0.7.15"
+		cfg.Version = "0.7.16"
 	}
 	host, _ := os.Hostname()
 	if host == "" {

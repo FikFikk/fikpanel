@@ -139,9 +139,11 @@ func (m *Manager) Apply(ctx context.Context, site *store.Site, previousDomain st
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
-	// Pastikan pool PHP-FPM khusus situs selalu selaras bila pengguna Unix terisolasi situs telah aktif
+	// Pastikan pool PHP-FPM khusus situs selalu selaras bila pengguna Unix terisolasi situs telah aktif (fail-closed)
 	if !m.mock && site.Enabled == 1 && site.Kind == "php" && SiteUserExists(site.Domain) {
-		_, _ = EnsureSitePHPPool(ctx, site)
+		if _, err := EnsureSitePHPPool(ctx, site); err != nil {
+			return fmt.Errorf("gagal menerapkan pool PHP-FPM terisolasi untuk %s: %w", site.Domain, err)
+		}
 	}
 
 	cert, err := m.store.GetCertificate(ctx, site.ID)

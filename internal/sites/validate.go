@@ -146,6 +146,23 @@ func ValidateUpstream(raw string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+// isProtectedSystemPrefix memeriksa apakah path berada di bawah direktori sistem operasi
+// atau direktori data internal FikPanel yang tidak boleh diakses/diubah kepemilikannya oleh situs tenant
+func isProtectedSystemPrefix(clean string) bool {
+	if clean == "/" {
+		return true
+	}
+	for _, pref := range []string{
+		"/etc", "/bin", "/sbin", "/usr", "/boot", "/proc", "/sys", "/dev", "/root", "/run",
+		"/opt/fikpanel", "/var/lib/fikpanel", "/var/lib/panel", "/etc/fikpanel",
+	} {
+		if clean == pref || strings.HasPrefix(clean, pref+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateRootPath memastikan path web root absolut, bersih, dan aman disisipkan ke konfigurasi
 func ValidateRootPath(raw string) (string, error) {
 	p := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
@@ -159,10 +176,8 @@ func ValidateRootPath(raw string) (string, error) {
 		return "", fmt.Errorf("direktori situs mengandung karakter terlarang")
 	}
 	clean := path.Clean(p)
-	for _, forbidden := range []string{"/", "/etc", "/bin", "/sbin", "/usr", "/boot", "/proc", "/sys", "/dev", "/root"} {
-		if clean == forbidden {
-			return "", fmt.Errorf("direktori sistem %s tidak boleh dijadikan web root", clean)
-		}
+	if isProtectedSystemPrefix(clean) {
+		return "", fmt.Errorf("direktori sistem atau data internal panel %s tidak boleh dijadikan web root", clean)
 	}
 	return clean, nil
 }

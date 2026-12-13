@@ -17,6 +17,70 @@ var (
 	reSafePyModName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 )
 
+// setEnvOverride memperbarui atau menambahkan pasangan KEY=VALUE pada slice environment perintah
+func setEnvOverride(env []string, key, val string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + val
+			return env
+		}
+	}
+	return append(env, prefix+val)
+}
+
+// isAllowedSiteExecEnvKey menentukan apakah nama variabel environment aman diteruskan ke proses build/situs tenant
+func isAllowedSiteExecEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	switch upper {
+	case "PATH", "LANG", "LANGUAGE", "TZ", "TERM", "COLORTERM", "SHELL", "USER", "LOGNAME",
+		"HOME", "TMP", "TMPDIR", "TEMP",
+		"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+		"CI", "DEBIAN_FRONTEND", "NO_COLOR", "FORCE_COLOR",
+		"NODE_ENV", "NODE_OPTIONS", "YARN_CACHE_FOLDER", "PNPM_HOME", "BUN_INSTALL", "PM2_HOME",
+		"GOPATH", "GOCACHE", "GOMODCACHE", "GOENV", "CGO_ENABLED", "GOOS", "GOARCH",
+		"PIP_CACHE_DIR", "PIP_DISABLE_PIP_VERSION_CHECK", "PYTHONUNBUFFERED", "VIRTUAL_ENV",
+		"PHP_INI_SCAN_DIR",
+		"GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT",
+		"NO_PROXY",
+		"SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT":
+		return true
+	}
+	for _, pref := range []string{"LC_", "COMPOSER_", "NPM_CONFIG_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "FIK_ADMIN_"} {
+		if strings.HasPrefix(upper, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeSiteExecEnv menyaring environment dengan allowlist ketat agar rahasia daemon root
+// (seperti GITHUB_TOKEN, CLOUDFLARE_API_TOKEN, AWS_*, FIKPANEL_*, AI key) tidak pernah bocor ke proses tenant.
+func sanitizeSiteExecEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	idxByKey := make(map[string]int, len(env))
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := kv[:eq]
+		if !isAllowedSiteExecEnvKey(k) {
+			continue
+		}
+		if prevIdx, exists := idxByKey[k]; exists {
+			out[prevIdx] = kv
+		} else {
+			idxByKey[k] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 // isSafeGitBranch memvalidasi nama branch Git agar tidak dapat menyisipkan flag CLI (seperti `--upload-pack`)
 func isSafeGitBranch(b string) bool {
 	s := strings.TrimSpace(b)

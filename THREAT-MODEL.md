@@ -44,7 +44,8 @@ FikPanel adalah panel kontrol server Linux ringan berbasis Go (`cmd/fikpanel`, `
 - invariants:
   - I1 Semua rute API non-publik dibungkus `AuthMiddleware`. Enforced: `internal/server/server.go` `registerRoutes`, `internal/server/middleware.go` `AuthMiddleware`.
   - I2 Permintaan mutasi terautentikasi diverifikasi oleh `CSRFMiddleware`. Enforced: `internal/server/server.go` `NewServer`, `internal/server/middleware.go` `CSRFMiddleware`.
-  - I3 Akses kredensial database plaintext memerlukan Vault step-up aktif (`HTTP 423` saat terkunci). Enforced: `internal/server/database_routes.go` `handleRevealDatabaseSecret`.
+  - I3 Akses kredensial database plaintext, unduhan snapshot DB, SSO phpMyAdmin, dan URL webhook pada ekspor konfigurasi memerlukan Vault step-up aktif (`HTTP 423` / `webhooks_redacted: true` saat terkunci). Enforced: `internal/server/database_routes.go` `handleRevealDatabaseSecret` & `handleWebGuiSSO`, `internal/server/settings_routes.go` `handleDownloadDBBackup` & `handleExportPanelConfig`.
+  - I12 Seluruh kolom rahasia SQLite (8 tabel/kategori termasuk `system_webhooks.webhook_url`) dienkripsi AES-256-GCM menggunakan master key 256-bit eksternal `0600` (`<dataDir>/.panel.key`) di luar berkas database, dengan dekripsi fail-closed. Enforced: `internal/store/secrets.go`, `internal/cloudflare/client.go`.
 - sinks: penerbitan sesi, pembukaan Vault, penyimpanan/dekripsi rahasia SQLite, pembatasan IP & rate limit.
 
 ### S2 MCP Server & API Tokens
@@ -70,6 +71,7 @@ FikPanel adalah panel kontrol server Linux ringan berbasis Go (`cmd/fikpanel`, `
 - input: domain, konfigurasi vhost/rewrite/redirect, payload GitHub/GitLab webhook, isi repositori Git, berkas `.env`, perintah cron/PM2
 - invariants:
   - I7 Webhook Git memverifikasi `{id}`, `{secret}` serta signature/token sebelum menjalankan pull/deploy. Enforced: `internal/server/server.go` `registerRoutes`.
+  - I13 Setiap situs terisolasi berjalan sebagai pengguna Unix khusus (`fik_<slug>_<hash6>`) dan pool PHP-FPM `pm = ondemand` terpisah (fail-closed pada `Manager.Apply`); seluruh subproses situs menyaring environment daemon root melalui `sanitizeSiteExecEnv` dengan `Groups: []uint32{}`; penulisan root ke direktori situs (`.env`, `fikpanel-deploy.log`) menggunakan `writeFileAtomicNoSymlink`; serta prefiks direktori sistem/data panel ditolak pada `ValidateRootPath`/`IsSharedSystemRoot`/`ApplySitePermissions`. Enforced: `internal/sites/isolation.go`, `internal/sites/validate.go`, `internal/sites/manager.go`, `internal/server/site_exec_unix.go`, `internal/server/site_sec_helpers.go`.
 - sinks: penulisan vhost Nginx & `nginx -t`/reload, `git clone/fetch`, `composer`/`npm`/`go build`, unit systemd, eksekusi skrip cron.
 
 ### S5 File Manager, Databases, Credentials Scanner & Backups/S3
@@ -86,6 +88,7 @@ FikPanel adalah panel kontrol server Linux ringan berbasis Go (`cmd/fikpanel`, `
 - input: access log Nginx, aturan WAF/UFW, nama paket APT, endpoint/kunci AI & Cloudflare, target Uptime probe, rilis updater GitHub
 - invariants:
   - I9 Instalasi paket App Store memvalidasi nama paket terhadap regex Debian ketat sebelum `apt-get`. Enforced: `internal/appstore/**`.
+  - I14 Seluruh permintaan HTTP updater (`releases.atom`, REST API, unduhan arsip rilis) menerapkan allowlist domain GitHub HTTPS maksimum 5 redirect serta mencabut header `Authorization` pada redirect lintas origin. Enforced: `internal/updater/release.go` `applyReleaseRedirectPolicy`.
 - sinks: `ufw`/`iptables`/`sysctl`/`apt-get`, request HTTP keluar (Uptime/Webhook/Cloudflare/AI/Updater), penggantian biner self-update, parsing log tak tepercaya.
 
 ### S7 Frontend SPA & Client-Side Boundaries

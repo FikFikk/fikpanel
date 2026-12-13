@@ -1599,9 +1599,11 @@ type panelConfigExportBundle struct {
 	Preferences      PanelPreferences        `json:"preferences"`
 	TerminalCommands []store.TerminalCommand `json:"terminal_commands"`
 	Webhooks         []store.SystemWebhook   `json:"webhooks"`
+	WebhooksRedacted bool                    `json:"webhooks_redacted,omitempty"`
 }
 
-// handleExportPanelConfig mengekspor profil pengaturan panel (tema, branding, bahasa, shortcut terminal, webhook) sebagai JSON
+// handleExportPanelConfig mengekspor profil pengaturan panel (tema, branding, bahasa, shortcut terminal, webhook) sebagai JSON.
+// URL webhook sensitif (token Telegram/Discord) otomatis disembunyikan bila sesi Vault belum dibuka.
 func (s *Server) handleExportPanelConfig(w http.ResponseWriter, r *http.Request) {
 	prefs := s.loadPanelPreferences(r.Context())
 	cmds, _ := s.store.ListTerminalCommands(r.Context())
@@ -1613,6 +1615,15 @@ func (s *Server) handleExportPanelConfig(w http.ResponseWriter, r *http.Request)
 		hooks = []store.SystemWebhook{}
 	}
 
+	vaultUnlocked, _ := s.isVaultUnlocked(r)
+	webhooksRedacted := false
+	if !vaultUnlocked && len(hooks) > 0 {
+		webhooksRedacted = true
+		for i := range hooks {
+			hooks[i].WebhookURL = ""
+		}
+	}
+
 	bundle := panelConfigExportBundle{
 		SchemaVersion:    1,
 		ExportedAt:       time.Now().Unix(),
@@ -1620,6 +1631,7 @@ func (s *Server) handleExportPanelConfig(w http.ResponseWriter, r *http.Request)
 		Preferences:      prefs,
 		TerminalCommands: cmds,
 		Webhooks:         hooks,
+		WebhooksRedacted: webhooksRedacted,
 	}
 
 	filename := fmt.Sprintf("fikpanel-config-%s.json", time.Now().Format("20060102-150405"))

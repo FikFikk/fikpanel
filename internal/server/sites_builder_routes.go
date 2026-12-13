@@ -968,7 +968,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
-	baseGitEnv := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new", "HOME=/var/www")
+	baseGitEnv := append(sanitizeSiteExecEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new", "HOME=/var/www")
 	if githubToken != "" && strings.HasPrefix(repoURL, "https://github.com/") {
 		baseGitEnv = buildGitAuthEnv(baseGitEnv, githubToken)
 	}
@@ -1056,7 +1056,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 		// Hormati Redis bila .env.example memintanya dan Redis aktif di 127.0.0.1:6379; selain itu pakai driver file yang aman
 		sessionDriver := "file"
 		cacheStore := "file"
-		if rawEx, exErr := os.ReadFile(filepath.Join(targetDir, ".env.example")); exErr == nil && isLocalRedisListening() {
+		if rawEx, exErr := readRegularFileNoSymlink(filepath.Join(targetDir, ".env.example"), 1*1024*1024); exErr == nil && isLocalRedisListening() {
 			exStr := string(rawEx)
 			if strings.Contains(exStr, "SESSION_DRIVER=redis") {
 				sessionDriver = "redis"
@@ -1086,8 +1086,8 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 			envLines = append(envLines, fmt.Sprintf("DB_USERNAME=%s", dbUser))
 			envLines = append(envLines, fmt.Sprintf("DB_PASSWORD=%s", quoteEnvValue(dbPass)))
 		}
-		// Pertahankan variabel tambahan dari .env.example yang belum didefinisikan di atas
-		if rawExample, err := os.ReadFile(filepath.Join(targetDir, ".env.example")); err == nil {
+		// Pertahankan variabel tambahan dari .env.example yang belum didefinisikan di atas (anti symlink)
+		if rawExample, err := readRegularFileNoSymlink(filepath.Join(targetDir, ".env.example"), 1*1024*1024); err == nil {
 			definedKeys := map[string]bool{
 				"PORT": true, "NODE_ENV": true, "APP_NAME": true, "APP_ENV": true,
 				"APP_DEBUG": true, "APP_URL": true, "APP_KEY": true, "SESSION_DRIVER": true, "SESSION_COOKIE": true,
@@ -1108,8 +1108,8 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 				}
 			}
 		}
-		// Simpan .env dengan izin ketat 0640 (tidak world-readable)
-		_ = os.WriteFile(envPath, []byte(strings.Join(envLines, "\n")+"\n"), 0o640)
+		// Simpan .env secara atomik anti-symlink dengan izin ketat 0640 (tidak world-readable)
+		_ = writeFileAtomicNoSymlink(envPath, []byte(strings.Join(envLines, "\n")+"\n"), 0o640)
 	}
 
 	updateSiteDeployProgress(site.Domain, 44, "env", "Menyuntikkan variabel .env & menyelaraskan struktur direktori...")
@@ -1253,7 +1253,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 			// Bersihkan placeholder stub '{{ ViewAny }}' pada app/Policies/*.php hasil shield:generate
 			sanitizeFilamentShieldPolicies(targetDir)
 
-			_ = os.WriteFile(filepath.Join(targetDir, "fikpanel-deploy.log"), combinedLog, 0o640)
+			_ = writeFileAtomicNoSymlink(filepath.Join(targetDir, "fikpanel-deploy.log"), combinedLog, 0o600)
 		} else if isNonPHPStack {
 			// Pipeline universal zero-config untuk Node.js (PM2), Static SPA (Nginx dist/), Golang (systemd), & Python (.venv + systemd)
 			updateSiteDeployProgress(site.Domain, 62, "build", "Membangun proyek "+insp.Framework+" & menyalakan layanan terkelola...")
@@ -1277,7 +1277,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 					deployWarnings = append(deployWarnings, "Perintah post-deploy kustom melaporkan galat")
 				}
 			}
-			_ = os.WriteFile(filepath.Join(targetDir, "fikpanel-deploy.log"), combinedLog, 0o640)
+			_ = writeFileAtomicNoSymlink(filepath.Join(targetDir, "fikpanel-deploy.log"), combinedLog, 0o600)
 		} else {
 			if hasComposer && (postCmd == "" || strings.Contains(postCmd, "composer install")) {
 				postCmd = fmt.Sprintf("(%s install --no-interaction --prefer-dist --optimize-autoloader || %s install --no-interaction --prefer-dist --ignore-platform-reqs || %s install --no-interaction --prefer-dist --ignore-platform-reqs --no-scripts)", compCmd, compCmd, compCmd)
@@ -1292,7 +1292,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 			if buildErr != nil {
 				deployWarnings = append(deployWarnings, "Perintah build melaporkan galat; periksa fikpanel-deploy.log")
 			}
-			_ = os.WriteFile(filepath.Join(targetDir, "fikpanel-deploy.log"), out, 0o640)
+			_ = writeFileAtomicNoSymlink(filepath.Join(targetDir, "fikpanel-deploy.log"), out, 0o600)
 		}
 
 		if len(deployWarnings) > 0 && notes != nil {
@@ -1858,7 +1858,7 @@ echo "OK:" . $u->id;
 
 	cmd := exec.CommandContext(pctx, phpBin, "-r", phpScript)
 	cmd.Dir = projectDir
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(sanitizeSiteExecEnv(os.Environ()),
 		"FIK_ADMIN_NAME="+adminName,
 		"FIK_ADMIN_EMAIL="+adminEmail,
 		"FIK_ADMIN_PASS="+adminPass,
