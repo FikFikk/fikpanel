@@ -1,4 +1,4 @@
-﻿package services
+package services
 
 import (
 	"context"
@@ -32,22 +32,26 @@ func TestServiceManager(t *testing.T) {
 		t.Fatalf("Gagal inisialisasi default services: %v", err)
 	}
 
+	// Pastikan ketiga layanan inti bawaan tersimpan di tabel managed_services
+	for _, required := range []string{"nginx.service", "sshd.service", "fikpanel.service"} {
+		var count int
+		if err := s.DB().QueryRowContext(ctx, "SELECT COUNT(1) FROM managed_services WHERE unit = ?", required).Scan(&count); err != nil || count != 1 {
+			t.Errorf("Service default wajib %s tidak tersimpan pada managed_services (count=%d err=%v)", required, count, err)
+		}
+	}
+
 	list, err := mgr.ListServices(ctx)
 	if err != nil {
 		t.Fatalf("Gagal membaca daftar service: %v", err)
 	}
 
+	// Di Linux, ListServices menyaring unit not-found (mis. fikpanel.service belum terpasang di runner CI)
 	if len(list) < 3 {
-		t.Fatalf("Daftar service default harus minimal berjumlah 3, ditemukan: %d", len(list))
+		t.Fatalf("Daftar service terdeteksi harus minimal berjumlah 3, ditemukan: %d", len(list))
 	}
-	// Pastikan ketiga layanan inti bawaan selalu terdaftar (di Linux host unit tambahan juga dapat terdeteksi otomatis)
-	found := map[string]bool{}
 	for _, svc := range list {
-		found[svc.Unit] = true
-	}
-	for _, required := range []string{"nginx.service", "sshd.service", "fikpanel.service"} {
-		if !found[required] {
-			t.Errorf("Service default wajib %s tidak ditemukan pada daftar", required)
+		if svc.Unit == "" || svc.Category == "" {
+			t.Errorf("Metadata unit/kategori layanan tidak boleh kosong: %+v", svc)
 		}
 	}
 }
