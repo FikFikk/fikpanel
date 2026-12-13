@@ -263,7 +263,8 @@ func TestHandleBackupSiteEndpoint(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Gagal membaca entri tar: %v", err)
 		}
-		if hdr.Name == "index.php" {
+		cleanName := strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./")
+		if cleanName == "index.php" {
 			foundIndex = true
 		}
 		if strings.Contains(hdr.Name, "node_modules") {

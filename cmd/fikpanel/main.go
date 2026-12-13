@@ -820,5 +820,3 @@ func runRenewSSL(args []string) {
 		fmt.Printf("[✓] Pemindaian selesai: %d dari %d sertifikat dipicu perpanjangan otomatis.\n", renewed, total)
 	}
 }
-
-

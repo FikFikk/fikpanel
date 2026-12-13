@@ -165,7 +165,11 @@ func (s *Server) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 	req.Name = strings.TrimSpace(req.Name)
 	req.Username = strings.TrimSpace(req.Username)
 	if req.Name == "" || req.Username == "" || req.Password == "" {
-		http.Error(w, `{"error":"nama database, username, dan password wajib diisi"}`, http.StatusBadRequest)
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nama database, username, dan password wajib diisi"})
+		return
+	}
+	if !database.IsValidIdentifier(req.Name) || !database.IsValidIdentifier(req.Username) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nama database dan username hanya boleh memuat huruf, angka, garis bawah, atau strip"})
 		return
 	}
 	if req.AccessHost == "" {
@@ -646,6 +650,22 @@ func (s *Server) handleWebGuiStatus(w http.ResponseWriter, r *http.Request) {
 
 // handleWebGuiSSO membuat token sesi SSO acak 256-bit sekali pakai (wajib Vault terbuka bila memuat password)
 func (s *Server) handleWebGuiSSO(w http.ResponseWriter, r *http.Request) {
+	var req WebGuiSSORequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	targetDb := strings.TrimSpace(req.Database)
+	// Wajibkan Vault Step-Up terbuka terlebih dahulu sebelum memeriksa status phpMyAdmin atau memuat kredensial
+	if targetDb != "" {
+		if unlocked, _ := s.isVaultUnlocked(r); !unlocked {
+			writeJSON(w, http.StatusLocked, map[string]interface{}{
+				"ok":           false,
+				"vault_locked": true,
+				"error":        "Vault terkunci: verifikasi Passkey biometrik atau kata sandi admin untuk membuka Web GUI SSO database",
+			})
+			return
+		}
+	}
+
 	isInstalled, _ := database.IsPhpMyAdminInstalled()
 	if !isInstalled {
 		w.Header().Set("Content-Type", "application/json")
@@ -656,22 +676,6 @@ func (s *Server) handleWebGuiSSO(w http.ResponseWriter, r *http.Request) {
 			"message":   "Layanan phpMyAdmin belum terpasang di server. Silakan pasang paket phpMyAdmin terlebih dahulu melalui Quick Install.",
 		})
 		return
-	}
-
-	var req WebGuiSSORequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	targetDb := strings.TrimSpace(req.Database)
-	// Wajibkan Vault Step-Up terbuka saat mengakses sesi SSO kredensial database tersimpan
-	if targetDb != "" {
-		if unlocked, _ := s.isVaultUnlocked(r); !unlocked {
-			writeJSON(w, http.StatusLocked, map[string]interface{}{
-				"ok":           false,
-				"vault_locked": true,
-				"error":        "Vault terkunci: verifikasi Passkey biometrik atau kata sandi admin untuk membuka Web GUI SSO database",
-			})
-			return
-		}
 	}
 
 	tokBytes := make([]byte, 32)
@@ -697,14 +701,13 @@ func (s *Server) handleWebGuiSSO(w http.ResponseWriter, r *http.Request) {
 	}
 	pass := strings.TrimSpace(req.Password)
 	if targetDb != "" {
-		var dbUser, dbPass string
-		err := s.store.DB().QueryRowContext(r.Context(), "SELECT username, password FROM databases WHERE engine = 'mysql' AND name = ? LIMIT 1", targetDb).Scan(&dbUser, &dbPass)
-		if err == nil {
+		// Gunakan GetDatabaseByName agar kata sandi terenkripsi AES-256-GCM otomatis didekripsi
+		if rec, err := s.store.GetDatabaseByName(r.Context(), "mysql", targetDb); err == nil && rec != nil {
 			if userName == "" || userName == targetDb {
-				userName = dbUser
+				userName = rec.Username
 			}
 			if pass == "" {
-				pass = dbPass
+				pass = rec.Password
 			}
 		}
 	}

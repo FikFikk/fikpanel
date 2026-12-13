@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"fikpanel/internal/sites"
@@ -30,12 +32,16 @@ func TestSiteDeployConfigWebhookAndSchedulerRoutes(t *testing.T) {
 	srv, cookie, cleanup := setupTestServerWithCookie(t)
 	defer cleanup()
 
-	// Buat situs PHP dummy di SQLite
+	// Buat situs PHP dummy di SQLite beserta berkas artisan agar valid di Linux & Windows
+	siteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siteDir, "artisan"), []byte("#!/usr/bin/env php\n"), 0o644); err != nil {
+		t.Fatalf("Gagal membuat berkas artisan uji: %v", err)
+	}
 	site, err := srv.store.CreateSite(t.Context(), &store.Site{
 		Domain:     "filament.example.com",
 		Aliases:    "[]",
 		Kind:       "php",
-		RootPath:   t.TempDir(),
+		RootPath:   siteDir,
 		PHPVersion: "8.3",
 		SSLMode:    "none",
 		Enabled:    1,
@@ -166,8 +172,18 @@ func TestSiteDeployConfigWebhookAndSchedulerRoutes(t *testing.T) {
 }
 
 func TestIsolateSiteRoute(t *testing.T) {
+	// Arahkan seluruh path Nginx/vhost/ssl/error ke direktori sementara agar pengujian hermetis di Linux non-root
+	vhostBase := t.TempDir()
+	t.Setenv("FIKPANEL_VHOST_DIR", filepath.Join(vhostBase, "conf.d"))
+	t.Setenv("FIKPANEL_CERT_DIR", filepath.Join(vhostBase, "ssl"))
+	t.Setenv("FIKPANEL_ERROR_DIR", filepath.Join(vhostBase, "error_pages"))
+	t.Setenv("FIKPANEL_NGINX_CONF", filepath.Join(vhostBase, "nginx.conf"))
+	t.Setenv("FIKPANEL_NGINX_ERROR_LOG", filepath.Join(vhostBase, "error.log"))
+	t.Setenv("FIKPANEL_NGINX_BACKUP_DIR", filepath.Join(vhostBase, "backups"))
+
 	srv, cookie, cleanup := setupTestServerWithCookie(t)
 	defer cleanup()
+	srv.nginx.SetMock(true)
 
 	// 1. Situs dengan direktori bersama /var/www/html harus ditolak (HTTP 400) demi mencegah penguncian lintas situs
 	sharedSite, err := srv.store.CreateSite(t.Context(), &store.Site{

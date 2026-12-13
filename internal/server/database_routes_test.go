@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"fikpanel/internal/metrics"
@@ -72,54 +74,71 @@ func TestDatabaseRoutes(t *testing.T) {
 		t.Errorf("diharapkan database awal bersih (0 database), didapat: %d", len(listResp.Databases))
 	}
 
-	// 3. Uji POST /api/databases/mysql/create
-	createPayload := map[string]string{
-		"name":        "sql_unit_test",
-		"username":    "usr_unit_test",
-		"password":    "P@ssw0rdUnitTest123!",
-		"access_host": "localhost",
-		"note":        "Testing creation",
-	}
-	bodyBytes, _ := json.Marshal(createPayload)
-	reqCreate := httptest.NewRequest(http.MethodPost, "/api/databases/mysql/create", bytes.NewReader(bodyBytes))
-	reqCreate.SetPathValue("engine", "mysql")
-	wCreate := httptest.NewRecorder()
-	srv.handleCreateDatabase(wCreate, reqCreate)
-
-	if wCreate.Code != http.StatusCreated {
-		t.Fatalf("diharapkan status 201 saat membuat db, didapat %d: %s", wCreate.Code, wCreate.Body.String())
+	// 3. Uji validasi penolakan nama database ilegal pada POST /api/databases/mysql/create
+	badPayload, _ := json.Marshal(map[string]string{
+		"name":     "bad; DROP TABLE users",
+		"username": "usr_bad",
+		"password": "P@ssw0rdUnitTest123!",
+	})
+	reqBadCreate := httptest.NewRequest(http.MethodPost, "/api/databases/mysql/create", bytes.NewReader(badPayload))
+	reqBadCreate.SetPathValue("engine", "mysql")
+	wBadCreate := httptest.NewRecorder()
+	srv.handleCreateDatabase(wBadCreate, reqBadCreate)
+	if wBadCreate.Code != http.StatusBadRequest {
+		t.Fatalf("diharapkan 400 untuk nama database ilegal, didapat %d: %s", wBadCreate.Code, wBadCreate.Body.String())
 	}
 
-	// 3b. Uji PUT /api/databases/mysql/{name}/password
-	pwPayload := map[string]string{
-		"password": "NewSecretPassword456!",
-	}
-	pwBytes, _ := json.Marshal(pwPayload)
-	reqPw := httptest.NewRequest(http.MethodPut, "/api/databases/mysql/sql_unit_test/password", bytes.NewReader(pwBytes))
-	reqPw.SetPathValue("engine", "mysql")
-	reqPw.SetPathValue("name", "sql_unit_test")
-	wPw := httptest.NewRecorder()
-	srv.handleUpdateDatabasePassword(wPw, reqPw)
+	// Provisi fisik MySQL membutuhkan daemon MySQL + kredensial root; jalankan penuh di non-Linux atau Linux root
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		// 3a. Uji POST /api/databases/mysql/create
+		createPayload := map[string]string{
+			"name":        "sql_unit_test",
+			"username":    "usr_unit_test",
+			"password":    "P@ssw0rdUnitTest123!",
+			"access_host": "localhost",
+			"note":        "Testing creation",
+		}
+		bodyBytes, _ := json.Marshal(createPayload)
+		reqCreate := httptest.NewRequest(http.MethodPost, "/api/databases/mysql/create", bytes.NewReader(bodyBytes))
+		reqCreate.SetPathValue("engine", "mysql")
+		wCreate := httptest.NewRecorder()
+		srv.handleCreateDatabase(wCreate, reqCreate)
 
-	if wPw.Code != http.StatusOK {
-		t.Fatalf("diharapkan status 200 saat update password, didapat %d: %s", wPw.Code, wPw.Body.String())
-	}
+		if wCreate.Code != http.StatusCreated {
+			t.Fatalf("diharapkan status 201 saat membuat db, didapat %d: %s", wCreate.Code, wCreate.Body.String())
+		}
 
-	// Pastikan password di store telah terbarui
-	rec, err := st.GetDatabaseByName(reqPw.Context(), "mysql", "sql_unit_test")
-	if err != nil || rec.Password != "NewSecretPassword456!" {
-		t.Fatalf("password di store tidak cocok setelah diperbarui: %v, rec: %+v", err, rec)
-	}
+		// 3b. Uji PUT /api/databases/mysql/{name}/password
+		pwPayload := map[string]string{
+			"password": "NewSecretPassword456!",
+		}
+		pwBytes, _ := json.Marshal(pwPayload)
+		reqPw := httptest.NewRequest(http.MethodPut, "/api/databases/mysql/sql_unit_test/password", bytes.NewReader(pwBytes))
+		reqPw.SetPathValue("engine", "mysql")
+		reqPw.SetPathValue("name", "sql_unit_test")
+		wPw := httptest.NewRecorder()
+		srv.handleUpdateDatabasePassword(wPw, reqPw)
 
-	// 4. Uji DELETE /api/databases/mysql/{name}
-	reqDelete := httptest.NewRequest(http.MethodDelete, "/api/databases/mysql/sql_unit_test", nil)
-	reqDelete.SetPathValue("engine", "mysql")
-	reqDelete.SetPathValue("name", "sql_unit_test")
-	wDelete := httptest.NewRecorder()
-	srv.handleDeleteDatabase(wDelete, reqDelete)
+		if wPw.Code != http.StatusOK {
+			t.Fatalf("diharapkan status 200 saat update password, didapat %d: %s", wPw.Code, wPw.Body.String())
+		}
 
-	if wDelete.Code != http.StatusOK {
-		t.Fatalf("diharapkan status 200 saat menghapus db, didapat %d: %s", wDelete.Code, wDelete.Body.String())
+		// Pastikan password di store telah terbarui
+		rec, err := st.GetDatabaseByName(reqPw.Context(), "mysql", "sql_unit_test")
+		if err != nil || rec.Password != "NewSecretPassword456!" {
+			t.Fatalf("password di store tidak cocok setelah diperbarui: %v, rec: %+v", err, rec)
+		}
+
+		// 4. Uji DELETE /api/databases/mysql/{name}
+		reqDelete := httptest.NewRequest(http.MethodDelete, "/api/databases/mysql/sql_unit_test", nil)
+		reqDelete.SetPathValue("engine", "mysql")
+		reqDelete.SetPathValue("name", "sql_unit_test")
+		wDelete := httptest.NewRecorder()
+		srv.handleDeleteDatabase(wDelete, reqDelete)
+
+		if wDelete.Code != http.StatusOK {
+			t.Fatalf("diharapkan status 200 saat menghapus db, didapat %d: %s", wDelete.Code, wDelete.Body.String())
+		}
 	}
 
 	// 5. Uji POST /api/databases/install (Quick Install trigger)

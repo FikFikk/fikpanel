@@ -37,7 +37,17 @@ func TestServiceManager(t *testing.T) {
 		t.Fatalf("Gagal membaca daftar service: %v", err)
 	}
 
-	if len(list) != 3 {
-		t.Errorf("Daftar service default harus berjumlah 3, ditemukan: %d", len(list))
+	if len(list) < 3 {
+		t.Fatalf("Daftar service default harus minimal berjumlah 3, ditemukan: %d", len(list))
+	}
+	// Pastikan ketiga layanan inti bawaan selalu terdaftar (di Linux host unit tambahan juga dapat terdeteksi otomatis)
+	found := map[string]bool{}
+	for _, svc := range list {
+		found[svc.Unit] = true
+	}
+	for _, required := range []string{"nginx.service", "sshd.service", "fikpanel.service"} {
+		if !found[required] {
+			t.Errorf("Service default wajib %s tidak ditemukan pada daftar", required)
+		}
 	}
 }

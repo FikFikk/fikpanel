@@ -296,6 +296,13 @@ func (m *Manager) ServiceAction(ctx context.Context, action string) error {
 	return nil
 }
 
+// SetMock mengatur mode simulasi Nginx untuk pengujian hermetis tanpa menyentuh daemon host
+func (m *Manager) SetMock(mock bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mock = mock
+}
+
 // ApplyChange menguji seluruh konfigurasi lalu reload bila Nginx berjalan (dipakai setelah vhost berubah)
 func (m *Manager) ApplyChange(ctx context.Context) error {
 	if err := m.TestConfigFile(ctx, m.paths.ConfFile); err != nil {

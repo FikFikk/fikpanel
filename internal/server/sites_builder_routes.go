@@ -2491,7 +2491,3 @@ func (s *Server) handleSiteGitPull(w http.ResponseWriter, r *http.Request) {
 		"health_summary":    res.HealthSummary,
 	})
 }
-
-
-
-
