@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"fikpanel/internal/cloudflare"
+	"fikpanel/internal/sites"
 	"fikpanel/internal/store"
 )
 
@@ -140,13 +141,13 @@ type siteDeployResult struct {
 	HealthSummary   string
 }
 
-// runLaravelProductionOptimize membersihkan cache lama lalu membangun cache produksi Laravel & Filament (v3/v4) sebagai www-data
-func runLaravelProductionOptimize(ctx context.Context, projectDir, phpBin string, execEnv []string, autoOptimize bool, appendLog func(string, string)) {
+// runLaravelProductionOptimize membersihkan cache lama lalu membangun cache produksi Laravel & Filament (v3/v4) sebagai pengguna situs
+func runLaravelProductionOptimize(ctx context.Context, domain, projectDir, phpBin string, execEnv []string, autoOptimize bool, appendLog func(string, string)) {
 	runArtisan := func(args ...string) ([]byte, error) {
 		c := exec.CommandContext(ctx, phpBin, append([]string{"artisan"}, args...)...)
 		c.Dir = projectDir
 		c.Env = execEnv
-		configureSiteCmdAsWebUser(c)
+		configureSiteCmdForSite(c, domain)
 		return c.CombinedOutput()
 	}
 
@@ -188,22 +189,16 @@ func runLaravelProductionOptimize(ctx context.Context, projectDir, phpBin string
 	}
 }
 
-// fixSiteWebPermissions merapikan kepemilikan www-data tanpa mengikuti symlink, izin ketat .env (0640), dan izin tulis storage/cache
+// fixSiteWebPermissions merapikan kepemilikan pengguna terisolasi situs (atau www-data), izin ketat .env, dan izin tulis storage/cache
 func fixSiteWebPermissions(ctx context.Context, projectDir string, site *store.Site) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	_ = exec.CommandContext(ctx, "chown", "-R", "-h", "www-data:www-data", projectDir).Run()
-	envPath := filepath.Join(projectDir, ".env")
-	if st, err := os.Lstat(envPath); err == nil && st.Mode().IsRegular() {
-		_ = os.Chmod(envPath, 0o640)
+	domain := ""
+	if site != nil {
+		domain = site.Domain
 	}
-	for _, writableSub := range []string{"storage", "bootstrap/cache"} {
-		subPath := filepath.Join(projectDir, writableSub)
-		if st, err := os.Lstat(subPath); err == nil && st.IsDir() {
-			_ = exec.CommandContext(ctx, "chmod", "-R", "775", subPath).Run()
-		}
-	}
+	_ = sites.ApplySitePermissions(ctx, domain, projectDir)
 	if site != nil && site.Kind == "php" && site.PHPVersion != "" {
 		_ = exec.CommandContext(ctx, "systemctl", "reload", fmt.Sprintf("php%s-fpm", site.PHPVersion)).Run()
 	}
@@ -233,7 +228,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 
 	token, _ := s.store.GetSetting(dctx, "github_token")
 	origRemoteCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "remote", "get-url", "origin")
-	configureSiteCmdAsWebUser(origRemoteCmd)
+	configureSiteCmdForSite(origRemoteCmd, site.Domain)
 	origRemoteBytes, _ := origRemoteCmd.Output()
 	origRemoteURL := strings.TrimSpace(string(origRemoteBytes))
 	cleanRemoteURL := origRemoteURL
@@ -243,7 +238,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 			cleanRemoteURL = u.String()
 			// Hapus kredensial lama yang sempat tersimpan di .git/config
 			cleanCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "remote", "set-url", "origin", cleanRemoteURL)
-			configureSiteCmdAsWebUser(cleanCmd)
+			configureSiteCmdForSite(cleanCmd, site.Domain)
 			_ = cleanCmd.Run()
 		}
 	}
@@ -289,7 +284,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		downCmd := exec.CommandContext(dctx, phpBin, "artisan", "down", "--retry=15")
 		downCmd.Dir = projectDir
 		downCmd.Env = execEnv
-		configureSiteCmdAsWebUser(downCmd)
+		configureSiteCmdForSite(downCmd, site.Domain)
 		if out, err := downCmd.CombinedOutput(); err == nil {
 			inMaintenance = true
 			appendStepLog(phpBin+" artisan down --retry=15", string(out))
@@ -302,7 +297,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 			upCmd := exec.CommandContext(upCtx, phpBin, "artisan", "up")
 			upCmd.Dir = projectDir
 			upCmd.Env = execEnv
-			configureSiteCmdAsWebUser(upCmd)
+			configureSiteCmdForSite(upCmd, site.Domain)
 			_ = upCmd.Run()
 		}
 	}()
@@ -327,15 +322,15 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 	}
 
 	if opts.RollbackCommit != "" {
-		// Mode 1-Klik Rollback ke commit tertentu sebagai www-data dengan hooks & fsmonitor dimatikan
+		// Mode 1-Klik Rollback ke commit tertentu sebagai pengguna terisolasi situs dengan hooks & fsmonitor dimatikan
 		fetchCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "origin", branch)
 		fetchCmd.Env = gitEnv
-		configureSiteCmdAsWebUser(fetchCmd)
+		configureSiteCmdForSite(fetchCmd, site.Domain)
 		_, _ = fetchCmd.CombinedOutput()
 
 		resetCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "reset", "--hard", opts.RollbackCommit)
 		resetCmd.Env = gitEnv
-		configureSiteCmdAsWebUser(resetCmd)
+		configureSiteCmdForSite(resetCmd, site.Domain)
 		resetOut, resetErr := resetCmd.CombinedOutput()
 		restoreEnv()
 		if resetErr != nil {
@@ -354,17 +349,17 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 				cCmd := exec.CommandContext(dctx, "sh", "-c", compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader || "+compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-reqs")
 				cCmd.Dir = projectDir
 				cCmd.Env = execEnv
-				configureSiteCmdAsWebUser(cCmd)
+				configureSiteCmdForSite(cCmd, site.Domain)
 				cOut, _ := cCmd.CombinedOutput()
 				appendStepLog(compPrefix+" install", string(cOut))
 			}
 			if hasArtisan {
 				sanitizeFilamentShieldPolicies(projectDir)
-				runLaravelProductionOptimize(dctx, projectDir, phpBin, execEnv, opts.AutoOptimize, appendStepLog)
+				runLaravelProductionOptimize(dctx, site.Domain, projectDir, phpBin, execEnv, opts.AutoOptimize, appendStepLog)
 				qCmd := exec.CommandContext(dctx, phpBin, "artisan", "queue:restart")
 				qCmd.Dir = projectDir
 				qCmd.Env = execEnv
-				configureSiteCmdAsWebUser(qCmd)
+				configureSiteCmdForSite(qCmd, site.Domain)
 				_, _ = qCmd.CombinedOutput()
 			} else if site.Kind == "node" || site.Kind == "go" || site.Kind == "python" || site.Kind == "static" {
 				s.buildAndStartNonPHPProject(dctx, site, projectDir, execEnv, appendStepLog)
@@ -372,11 +367,11 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 			fixSiteWebPermissions(dctx, projectDir, site)
 		}
 	} else if opts.CustomCommand != "" && runtime.GOOS != "windows" {
-		// Mode perintah kustom dari modal Git Pull — dijalankan sebagai www-data untuk mengisolasi privilege
+		// Mode perintah kustom dari modal Git Pull — dijalankan sebagai pengguna terisolasi situs untuk membatasi privilege
 		shCmd := exec.CommandContext(dctx, "bash", "-c", opts.CustomCommand)
 		shCmd.Dir = projectDir
 		shCmd.Env = gitEnv
-		configureSiteCmdAsWebUser(shCmd)
+		configureSiteCmdForSite(shCmd, site.Domain)
 		shOut, shErr := shCmd.CombinedOutput()
 		restoreEnv()
 		if shErr != nil {
@@ -394,10 +389,10 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		}
 		fixSiteWebPermissions(dctx, projectDir, site)
 	} else {
-		// Mode standar anti-konflik sebagai www-data: git fetch + reset --hard origin/<branch> tanpa hooks/fsmonitor
+		// Mode standar anti-konflik sebagai pengguna terisolasi situs: git fetch + reset --hard origin/<branch> tanpa hooks/fsmonitor
 		fetchCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "origin", branch)
 		fetchCmd.Env = gitEnv
-		configureSiteCmdAsWebUser(fetchCmd)
+		configureSiteCmdForSite(fetchCmd, site.Domain)
 		fetchOut, fetchErr := fetchCmd.CombinedOutput()
 		if fetchErr != nil {
 			restoreEnv()
@@ -411,7 +406,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		}
 		resetCmd := exec.CommandContext(dctx, "git", "-C", projectDir, "-c", "core.fileMode=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "reset", "--hard", "origin/"+branch)
 		resetCmd.Env = gitEnv
-		configureSiteCmdAsWebUser(resetCmd)
+		configureSiteCmdForSite(resetCmd, site.Domain)
 		resetOut, resetErr := resetCmd.CombinedOutput()
 		restoreEnv()
 		if resetErr != nil {
@@ -434,13 +429,13 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 				compCmd := exec.CommandContext(dctx, "sh", "-c", compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader")
 				compCmd.Dir = projectDir
 				compCmd.Env = execEnv
-				configureSiteCmdAsWebUser(compCmd)
+				configureSiteCmdForSite(compCmd, site.Domain)
 				compOut, err := compCmd.CombinedOutput()
 				if err != nil {
 					compCmd2 := exec.CommandContext(dctx, "sh", "-c", compPrefix+" install --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-reqs")
 					compCmd2.Dir = projectDir
 					compCmd2.Env = execEnv
-					configureSiteCmdAsWebUser(compCmd2)
+					configureSiteCmdForSite(compCmd2, site.Domain)
 					compOut2, _ := compCmd2.CombinedOutput()
 					appendStepLog(compPrefix+" install (--ignore-platform-reqs)", string(compOut)+"\n"+string(compOut2))
 				} else {
@@ -454,7 +449,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 					npmCmd := exec.CommandContext(dctx, "sh", "-c", npmScript)
 					npmCmd.Dir = projectDir
 					npmCmd.Env = execEnv
-					configureSiteCmdAsWebUser(npmCmd)
+					configureSiteCmdForSite(npmCmd, site.Domain)
 					npmOut, _ := npmCmd.CombinedOutput()
 					appendLog := appendStepLog
 					appendLog("npm build (aset Laravel/Filament berubah)", string(npmOut))
@@ -464,7 +459,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 					migCmd := exec.CommandContext(dctx, phpBin, "artisan", "migrate", "--force")
 					migCmd.Dir = projectDir
 					migCmd.Env = execEnv
-					configureSiteCmdAsWebUser(migCmd)
+					configureSiteCmdForSite(migCmd, site.Domain)
 					migOut, _ := migCmd.CombinedOutput()
 					appendStepLog(phpBin+" artisan migrate --force", string(migOut))
 				}
@@ -472,14 +467,14 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 				sanitizeFilamentShieldPolicies(projectDir)
 
 				if opts.ClearCache || opts.AutoOptimize {
-					runLaravelProductionOptimize(dctx, projectDir, phpBin, execEnv, opts.AutoOptimize, appendStepLog)
+					runLaravelProductionOptimize(dctx, site.Domain, projectDir, phpBin, execEnv, opts.AutoOptimize, appendStepLog)
 				}
 
 				// Beri sinyal queue worker agar memuat ulang kode terbaru secara mulus tanpa memutus job aktif
 				qCmd := exec.CommandContext(dctx, phpBin, "artisan", "queue:restart")
 				qCmd.Dir = projectDir
 				qCmd.Env = execEnv
-				configureSiteCmdAsWebUser(qCmd)
+				configureSiteCmdForSite(qCmd, site.Domain)
 				if qOut, qErr := qCmd.CombinedOutput(); qErr == nil && strings.TrimSpace(string(qOut)) != "" {
 					appendStepLog(phpBin+" artisan queue:restart", string(qOut))
 				}
@@ -496,7 +491,7 @@ func (s *Server) executeSiteDeploy(ctx context.Context, site *store.Site, opts s
 		upCmd := exec.CommandContext(dctx, phpBin, "artisan", "up")
 		upCmd.Dir = projectDir
 		upCmd.Env = execEnv
-		configureSiteCmdAsWebUser(upCmd)
+		configureSiteCmdForSite(upCmd, site.Domain)
 		upOut, _ := upCmd.CombinedOutput()
 		inMaintenance = false
 		appendStepLog(phpBin+" artisan up", string(upOut))
@@ -933,8 +928,9 @@ func (s *Server) handleToggleLaravelScheduler(w http.ResponseWriter, r *http.Req
 	existing := s.findSiteLaravelSchedulerCron(r.Context(), site.Domain)
 	if req.Enabled {
 		phpBin := resolvePHPBinary(site.PHPVersion)
-		// Jalankan Laravel Scheduler sebagai www-data (bukan root) demi prinsip least privilege
-		cmd := fmt.Sprintf("runuser -u www-data -- %s %q schedule:run >> /dev/null 2>&1", phpBin, filepath.Join(projectDir, "artisan"))
+		siteUser := resolveSiteRuntimeUser(site.Domain)
+		// Jalankan Laravel Scheduler sebagai pengguna terisolasi situs (bukan root) demi prinsip least privilege
+		cmd := fmt.Sprintf("runuser -u %s -- %s %q schedule:run >> /dev/null 2>&1", siteUser, phpBin, filepath.Join(projectDir, "artisan"))
 		if existing != nil {
 			existing.Command = cmd
 			existing.Enabled = true
@@ -1023,7 +1019,7 @@ func (s *Server) handleOptimizeLaravelSite(w http.ResponseWriter, r *http.Reques
 	}
 
 	sanitizeFilamentShieldPolicies(projectDir)
-	runLaravelProductionOptimize(octx, projectDir, phpBin, execEnv, true, appendLog)
+	runLaravelProductionOptimize(octx, site.Domain, projectDir, phpBin, execEnv, true, appendLog)
 	fixSiteWebPermissions(octx, projectDir, site)
 
 	s.auditSite(r, "site.laravel.optimize", site.Domain, true, "Menjalankan optimasi cache produksi Laravel/Filament")

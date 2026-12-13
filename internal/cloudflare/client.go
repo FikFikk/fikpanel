@@ -212,6 +212,9 @@ func (c *Client) GetConfig(ctx context.Context) (*Config, error) {
 		}
 		return nil, err
 	}
+	if dec, decErr := c.store.DecryptSecret(token); decErr == nil {
+		token = dec
+	}
 
 	masked := ""
 	if len(token) > 8 {
@@ -236,11 +239,14 @@ func (c *Client) GetConfig(ctx context.Context) (*Config, error) {
 	}, nil
 }
 
-// getCredentials mengambil token/key dan email dari database
+// getCredentials mengambil token/key terdekripsi dan email dari database
 func (c *Client) getCredentials(ctx context.Context) (token string, email string, err error) {
 	err = c.store.DB().QueryRowContext(ctx, "SELECT api_token, email FROM cloudflare_configs WHERE id = 1 AND connected = 1").Scan(&token, &email)
 	if err != nil {
 		return "", "", fmt.Errorf("Cloudflare belum terhubung atau API token tidak ditemukan")
+	}
+	if dec, decErr := c.store.DecryptSecret(token); decErr == nil {
+		token = dec
 	}
 	return strings.TrimSpace(token), strings.TrimSpace(email), nil
 }
@@ -351,6 +357,11 @@ func (c *Client) SaveConfig(ctx context.Context, apiToken, email string) (*Confi
 		}
 	}
 
+	encToken, encErr := c.store.EncryptSecret(cleanToken)
+	if encErr != nil {
+		return nil, fmt.Errorf("gagal mengenkripsi token Cloudflare: %w", encErr)
+	}
+
 	now := time.Now().Unix()
 	_, err := c.store.DB().ExecContext(ctx, `
 		INSERT INTO cloudflare_configs (id, api_token, email, connected, account_name, account_id, created_at, updated_at)
@@ -362,7 +373,7 @@ func (c *Client) SaveConfig(ctx context.Context, apiToken, email string) (*Confi
 			account_name = excluded.account_name,
 			account_id = excluded.account_id,
 			updated_at = excluded.updated_at
-	`, cleanToken, cleanEmail, accName, accID, now, now)
+	`, encToken, cleanEmail, accName, accID, now, now)
 
 	if err != nil {
 		return nil, fmt.Errorf("gagal menyimpan konfigurasi Cloudflare: %w", err)

@@ -926,7 +926,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 
 		token, _ := s.store.GetSetting(pullCtx, "github_token")
 		origRemoteCmd := exec.CommandContext(pullCtx, "git", "-C", projectDir, "remote", "get-url", "origin")
-		configureSiteCmdAsWebUser(origRemoteCmd)
+		configureSiteCmdForSite(origRemoteCmd, site.Domain)
 		origRemoteBytes, _ := origRemoteCmd.Output()
 		cleanRemoteURL := strings.TrimSpace(string(origRemoteBytes))
 		if strings.Contains(cleanRemoteURL, "@github.com/") {
@@ -934,7 +934,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 				u.User = nil
 				cleanRemoteURL = u.String()
 				cleanCmd := exec.CommandContext(pullCtx, "git", "-C", projectDir, "remote", "set-url", "origin", cleanRemoteURL)
-				configureSiteCmdAsWebUser(cleanCmd)
+				configureSiteCmdForSite(cleanCmd, site.Domain)
 				_ = cleanCmd.Run()
 			}
 		}
@@ -962,7 +962,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 			logBuf.WriteString("==> " + title + "\n" + ai.RedactSecrets(clean) + "\n\n")
 		}
 
-		// Jalankan git pull sebagai www-data dengan hooks & fsmonitor dimatikan agar repo tak bisa mengeksekusi kode arbitrer
+		// Jalankan git pull sebagai pengguna terisolasi situs dengan hooks & fsmonitor dimatikan agar repo tak bisa mengeksekusi kode arbitrer
 		pullCmd := exec.CommandContext(pullCtx, "git", "-C", projectDir,
 			"-c", "core.fileMode=false",
 			"-c", "core.hooksPath=/dev/null",
@@ -970,7 +970,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 			"pull", "origin", branch,
 		)
 		pullCmd.Env = gitEnv
-		configureSiteCmdAsWebUser(pullCmd)
+		configureSiteCmdForSite(pullCmd, site.Domain)
 		pullOut, pullErr := pullCmd.CombinedOutput()
 		if envErr == nil && len(envBackup) > 0 {
 			_ = writeFileAtomicNoSymlink(envPath, envBackup, 0o640)
@@ -992,7 +992,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 				cCmd := exec.CommandContext(pullCtx, "composer", "install", "--no-interaction", "--prefer-dist", "--optimize-autoloader")
 				cCmd.Dir = projectDir
 				cCmd.Env = execEnv
-				configureSiteCmdAsWebUser(cCmd)
+				configureSiteCmdForSite(cCmd, site.Domain)
 				cOut, _ := cCmd.CombinedOutput()
 				appendStep("composer install", string(cOut))
 			}
@@ -1001,7 +1001,7 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 					mCmd := exec.CommandContext(pullCtx, "php", "artisan", "migrate", "--force")
 					mCmd.Dir = projectDir
 					mCmd.Env = execEnv
-					configureSiteCmdAsWebUser(mCmd)
+					configureSiteCmdForSite(mCmd, site.Domain)
 					mOut, _ := mCmd.CombinedOutput()
 					appendStep("php artisan migrate --force", string(mOut))
 				}
@@ -1010,21 +1010,12 @@ func (s *Server) buildMCPServer(includeOperator bool) *mcp.Server {
 					oCmd := exec.CommandContext(pullCtx, "php", "artisan", "optimize:clear")
 					oCmd.Dir = projectDir
 					oCmd.Env = execEnv
-					configureSiteCmdAsWebUser(oCmd)
+					configureSiteCmdForSite(oCmd, site.Domain)
 					oOut, _ := oCmd.CombinedOutput()
 					appendStep("php artisan optimize:clear", string(oOut))
 				}
 			}
-			_ = exec.CommandContext(pullCtx, "chown", "-R", "-h", "www-data:www-data", projectDir).Run()
-			for _, sub := range []string{"storage", "bootstrap/cache"} {
-				subPath := filepath.Join(projectDir, sub)
-				if st, statErr := os.Lstat(subPath); statErr == nil && st.IsDir() {
-					_ = exec.CommandContext(pullCtx, "chmod", "-R", "775", subPath).Run()
-				}
-			}
-			if site.Kind == "php" && site.PHPVersion != "" {
-				_ = exec.CommandContext(pullCtx, "systemctl", "reload", fmt.Sprintf("php%s-fpm", site.PHPVersion)).Run()
-			}
+			fixSiteWebPermissions(pullCtx, projectDir, site)
 		}
 
 		_, branchNow, repoNow, newCommit := inspectProjectGitMeta(projectDir)

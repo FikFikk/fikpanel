@@ -594,18 +594,19 @@ func ensureGoSystemdService(ctx context.Context, site *store.Site, projectDir, a
 		}
 	}
 	binPath := filepath.Join(projectDir, ".fikpanel-bin")
-	// Eksekusi go build langsung tanpa shell dan sebagai www-data untuk mencegah command injection dan privilege escalation
+	// Eksekusi go build langsung tanpa shell dan sebagai pengguna terisolasi situs untuk mencegah command injection dan eskalasi privilege
 	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "--", entry)
 	buildCmd.Dir = projectDir
 	buildCmd.Env = execEnv
-	configureSiteCmdAsWebUser(buildCmd)
+	configureSiteCmdForSite(buildCmd, site.Domain)
 	buildOut, buildErr := buildCmd.CombinedOutput()
 	appendLog("go build "+entry, string(buildOut))
 	if buildErr != nil {
 		return fmt.Errorf("go build gagal: %w", buildErr)
 	}
-	_ = os.Chmod(binPath, 0o755)
+	_ = os.Chmod(binPath, 0o750)
 
+	siteUser := resolveSiteRuntimeUser(site.Domain)
 	unitName := siteAppUnitName(site.Domain)
 	unitPath := filepath.Join("/etc/systemd/system", unitName)
 	unitContent := fmt.Sprintf(`[Unit]
@@ -614,8 +615,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=www-data
-Group=www-data
+User=%s
+Group=%s
 NoNewPrivileges=true
 PrivateTmp=true
 WorkingDirectory=%s
@@ -631,7 +632,7 @@ StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
-`, site.Domain, projectDir, projectDir, appPort, appPort, binPath)
+`, site.Domain, siteUser, siteUser, projectDir, projectDir, appPort, appPort, binPath)
 
 	if err := os.WriteFile(unitPath, []byte(unitContent), 0o644); err != nil {
 		return fmt.Errorf("gagal menulis unit systemd %s: %w", unitName, err)
@@ -661,7 +662,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 		venvCmd := exec.CommandContext(ctx, "python3", "-m", "venv", venvDir)
 		venvCmd.Dir = projectDir
 		venvCmd.Env = execEnv
-		configureSiteCmdAsWebUser(venvCmd)
+		configureSiteCmdForSite(venvCmd, site.Domain)
 		vOut, vErr := venvCmd.CombinedOutput()
 		appendLog("python3 -m venv .venv", string(vOut))
 		if vErr != nil {
@@ -676,7 +677,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 		pipCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "-r", "requirements.txt")
 		pipCmd.Dir = projectDir
 		pipCmd.Env = execEnv
-		configureSiteCmdAsWebUser(pipCmd)
+		configureSiteCmdForSite(pipCmd, site.Domain)
 		pOut, pErr := pipCmd.CombinedOutput()
 		appendLog(".venv/bin/pip install -r requirements.txt", string(pOut))
 		if pErr != nil {
@@ -686,7 +687,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 		pipCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", ".")
 		pipCmd.Dir = projectDir
 		pipCmd.Env = execEnv
-		configureSiteCmdAsWebUser(pipCmd)
+		configureSiteCmdForSite(pipCmd, site.Domain)
 		pOut, _ := pipCmd.CombinedOutput()
 		appendLog(".venv/bin/pip install .", string(pOut))
 	}
@@ -701,12 +702,12 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 		migCmd := exec.CommandContext(ctx, pyBin, "manage.py", "migrate", "--noinput")
 		migCmd.Dir = projectDir
 		migCmd.Env = execEnv
-		configureSiteCmdAsWebUser(migCmd)
+		configureSiteCmdForSite(migCmd, site.Domain)
 		mOut, _ := migCmd.CombinedOutput()
 		csCmd := exec.CommandContext(ctx, pyBin, "manage.py", "collectstatic", "--noinput")
 		csCmd.Dir = projectDir
 		csCmd.Env = execEnv
-		configureSiteCmdAsWebUser(csCmd)
+		configureSiteCmdForSite(csCmd, site.Domain)
 		csOut, _ := csCmd.CombinedOutput()
 		appendLog("django migrate & collectstatic", strings.TrimSpace(string(mOut)+"\n"+string(csOut)))
 
@@ -714,7 +715,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 			gCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "gunicorn")
 			gCmd.Dir = projectDir
 			gCmd.Env = execEnv
-			configureSiteCmdAsWebUser(gCmd)
+			configureSiteCmdForSite(gCmd, site.Domain)
 			_, _ = gCmd.CombinedOutput()
 		}
 		execStart = fmt.Sprintf("%s/bin/gunicorn %s --bind 127.0.0.1:%s --workers 2", venvDir, insp.PythonWSGI, appPort)
@@ -726,7 +727,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 			gCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "gunicorn")
 			gCmd.Dir = projectDir
 			gCmd.Env = execEnv
-			configureSiteCmdAsWebUser(gCmd)
+			configureSiteCmdForSite(gCmd, site.Domain)
 			_, _ = gCmd.CombinedOutput()
 		}
 		execStart = fmt.Sprintf("%s/bin/gunicorn %s --bind 127.0.0.1:%s --workers 2", venvDir, insp.PythonWSGI, appPort)
@@ -735,7 +736,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 			uCmd := exec.CommandContext(ctx, pipBin, "install", "--no-input", "uvicorn")
 			uCmd.Dir = projectDir
 			uCmd.Env = execEnv
-			configureSiteCmdAsWebUser(uCmd)
+			configureSiteCmdForSite(uCmd, site.Domain)
 			_, _ = uCmd.CombinedOutput()
 		}
 		asgiTarget := insp.PythonASGI
@@ -748,6 +749,7 @@ func ensurePythonSystemdService(ctx context.Context, site *store.Site, projectDi
 		execStart = fmt.Sprintf("%s/bin/uvicorn %s --host 127.0.0.1 --port %s", venvDir, asgiTarget, appPort)
 	}
 
+	siteUser := resolveSiteRuntimeUser(site.Domain)
 	unitName := siteAppUnitName(site.Domain)
 	unitPath := filepath.Join("/etc/systemd/system", unitName)
 	unitContent := fmt.Sprintf(`[Unit]
@@ -756,8 +758,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=www-data
-Group=www-data
+User=%s
+Group=%s
 NoNewPrivileges=true
 PrivateTmp=true
 WorkingDirectory=%s
@@ -772,7 +774,7 @@ StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
-`, site.Domain, projectDir, projectDir, appPort, execStart)
+`, site.Domain, siteUser, siteUser, projectDir, projectDir, appPort, execStart)
 
 	if err := os.WriteFile(unitPath, []byte(unitContent), 0o644); err != nil {
 		return fmt.Errorf("gagal menulis unit systemd %s: %w", unitName, err)
@@ -797,13 +799,13 @@ func (s *Server) buildAndStartNonPHPProject(ctx context.Context, site *store.Sit
 		_ = s.store.UpdateSite(ctx, site)
 	}
 
-	// Kasus 1: Static SPA (Vite / React / Vue / Svelte / Astro static) — build sebagai www-data lalu layani langsung oleh Nginx
+	// Kasus 1: Static SPA (Vite / React / Vue / Svelte / Astro static) — build sebagai pengguna situs lalu layani langsung oleh Nginx
 	if insp.IsStaticSPA || (site.Kind == "static" && insp.HasBuildScript) {
 		script := nodeInstallBuildScript(insp.PackageManager, insp.HasBuildScript)
 		cmd := exec.CommandContext(ctx, "sh", "-c", script)
 		cmd.Dir = projectDir
 		cmd.Env = execEnv
-		configureSiteCmdAsWebUser(cmd)
+		configureSiteCmdForSite(cmd, site.Domain)
 		out, err := cmd.CombinedOutput()
 		appendLog("SPA build ("+insp.PackageManager+")", string(out))
 		if err != nil {
@@ -847,26 +849,26 @@ func (s *Server) buildAndStartNonPHPProject(ctx context.Context, site *store.Sit
 		cmd := exec.CommandContext(ctx, "sh", "-c", script)
 		cmd.Dir = projectDir
 		cmd.Env = execEnv
-		configureSiteCmdAsWebUser(cmd)
+		configureSiteCmdForSite(cmd, site.Domain)
 		out, err := cmd.CombinedOutput()
 		appendLog("Node build ("+insp.PackageManager+")", string(out))
 		if err != nil {
 			warnings = append(warnings, "Build Node.js gagal; periksa log deployment")
 		}
 
-		// Jalankan migrasi ORM otomatis sebagai www-data jika Prisma / Drizzle terdeteksi
+		// Jalankan migrasi ORM otomatis sebagai pengguna situs jika Prisma / Drizzle terdeteksi
 		if insp.HasPrisma {
 			pCmd := exec.CommandContext(ctx, "sh", "-c", "npx prisma generate && (npx prisma migrate deploy || true)")
 			pCmd.Dir = projectDir
 			pCmd.Env = execEnv
-			configureSiteCmdAsWebUser(pCmd)
+			configureSiteCmdForSite(pCmd, site.Domain)
 			pOut, _ := pCmd.CombinedOutput()
 			appendLog("prisma generate & migrate", string(pOut))
 		} else if insp.HasDrizzle {
 			dCmd := exec.CommandContext(ctx, "sh", "-c", "npx drizzle-kit push --force || npx drizzle-kit push || true")
 			dCmd.Dir = projectDir
 			dCmd.Env = execEnv
-			configureSiteCmdAsWebUser(dCmd)
+			configureSiteCmdForSite(dCmd, site.Domain)
 			dOut, _ := dCmd.CombinedOutput()
 			appendLog("drizzle-kit push", string(dOut))
 		}
@@ -1754,8 +1756,11 @@ func (s *Server) handleUpdateSiteEnv(w http.ResponseWriter, r *http.Request) {
 
 	reloadedNote := ""
 	if runtime.GOOS != "windows" {
-		if site.Kind == "php" {
-			_ = exec.CommandContext(r.Context(), "chown", "-h", "www-data:www-data", envPath).Run()
+		siteUser := resolveSiteRuntimeUser(site.Domain)
+		_ = exec.CommandContext(r.Context(), "chown", "-h", siteUser+":"+siteUser, envPath).Run()
+		if siteUser != "www-data" {
+			_ = os.Chmod(envPath, 0o600)
+		} else {
 			_ = os.Chmod(envPath, 0o640)
 		}
 		if req.ApplyCache {
@@ -1765,7 +1770,7 @@ func (s *Server) handleUpdateSiteEnv(w http.ResponseWriter, r *http.Request) {
 			if site.Kind == "php" {
 				if _, statErr := os.Stat(filepath.Join(projectDir, "artisan")); statErr == nil {
 					phpBin := resolvePHPBinary(site.PHPVersion)
-					runLaravelProductionOptimize(actx, projectDir, phpBin, execEnv, true, func(string, string) {})
+					runLaravelProductionOptimize(actx, site.Domain, projectDir, phpBin, execEnv, true, func(string, string) {})
 					reloadedNote = " & cache Laravel/Filament diperbarui"
 				}
 			} else if site.Kind == "node" {
@@ -2078,14 +2083,15 @@ func (s *Server) handleToggleLaravelQueueWorker(w http.ResponseWriter, r *http.R
 
 	if req.Enabled {
 		phpBin := resolvePHPBinary(site.PHPVersion)
+		siteUser := resolveSiteRuntimeUser(site.Domain)
 		unitContent := fmt.Sprintf(`[Unit]
 Description=FikPanel Laravel Queue Worker (%s)
 After=network.target mysql.service mariadb.service redis-server.service
 
 [Service]
 Type=simple
-User=www-data
-Group=www-data
+User=%s
+Group=%s
 NoNewPrivileges=true
 PrivateTmp=true
 WorkingDirectory=%s
@@ -2097,7 +2103,7 @@ StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
-`, site.Domain, projectDir, phpBin, req.Tries, req.Timeout)
+`, site.Domain, siteUser, siteUser, projectDir, phpBin, req.Tries, req.Timeout)
 		if err := os.WriteFile(unitPath, []byte(unitContent), 0o644); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menulis unit queue worker: " + err.Error()})
 			return

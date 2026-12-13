@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -19,8 +20,10 @@ var migrationFS embed.FS
 
 // Store merepresentasikan koneksi database terkelola untuk fikpanel
 type Store struct {
-	db     *sql.DB
-	dbPath string
+	db        *sql.DB
+	dbPath    string
+	keyMu     sync.RWMutex
+	secretKey []byte
 }
 
 // Open menginisialisasi koneksi SQLite dengan konfigurasi WAL dan PRAGMA keamanan
@@ -51,6 +54,13 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("gagal menjalankan migrasi database: %w", err)
 	}
+
+	// Inisialisasi master key eksternal (<dataDir>/.panel.key) dan migrasikan kolom rahasia plaintext lama ke AES-256-GCM
+	if err := s.initSecretKey(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("gagal inisialisasi kunci enkripsi panel: %w", err)
+	}
+	s.migratePlaintextSecrets(ctx)
 
 	// Ketatkan izin berkas database SQLite beserta WAL/SHM dan direktori data agar tidak world-readable oleh tenant situs
 	if dbPath != "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {

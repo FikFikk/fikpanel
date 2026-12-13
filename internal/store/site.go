@@ -49,6 +49,9 @@ type Site struct {
 	ProcessUnit        string `json:"process_unit,omitempty"`
 	ProcessState       string `json:"process_state,omitempty"`
 	QueueWorkerEnabled bool   `json:"queue_worker_enabled,omitempty"`
+	UnixUser           string `json:"unix_user,omitempty"`
+	Isolated           bool   `json:"isolated"`
+	PHPPoolSocket      string `json:"php_pool_socket,omitempty"`
 }
 
 // Certificate merepresentasikan metadata sertifikat TLS milik sebuah situs

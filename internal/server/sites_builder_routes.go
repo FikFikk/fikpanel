@@ -951,7 +951,8 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return fmt.Errorf("gagal menyiapkan direktori clone sementara: %w", err)
 	}
-	_ = exec.CommandContext(ctx, "chown", "www-data:www-data", tmpDir).Run()
+	siteUser := resolveSiteRuntimeUser(site.Domain)
+	_ = exec.CommandContext(ctx, "chown", siteUser+":"+siteUser, tmpDir).Run()
 
 	// Matikan hooks & fsmonitor dan teruskan token melalui header sementara di environment (bukan di argumen URL)
 	args := []string{
@@ -974,7 +975,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 
 	cmd := exec.CommandContext(cctx, "git", args...)
 	cmd.Env = baseGitEnv
-	configureSiteCmdAsWebUser(cmd)
+	configureSiteCmdForSite(cmd, site.Domain)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		cleanOut := strings.ReplaceAll(string(out), githubToken, "***")
@@ -1170,6 +1171,10 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 	isNonPHPStack := !hasArtisan && !hasComposer && (site.Kind == "node" || site.Kind == "go" || site.Kind == "python" || insp.IsStaticSPA || insp.Kind == "node" || insp.Kind == "go" || insp.Kind == "python")
 
 	if postCmd != "" || hasArtisan || hasComposer || isNonPHPStack {
+		// Pastikan seluruh berkas hasil clone dan .env sudah dimiliki pengguna situs sebelum tahap build berjalan
+		if runtime.GOOS != "windows" {
+			_ = sites.ApplySitePermissions(ctx, site.Domain, targetDir)
+		}
 		bctx, bcancel := context.WithTimeout(ctx, 300*time.Second)
 		defer bcancel()
 		phpBin := resolvePHPBinary(site.PHPVersion)
@@ -1200,6 +1205,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 				c := exec.CommandContext(bctx, "sh", "-c", script)
 				c.Dir = targetDir
 				c.Env = buildEnv
+				configureSiteCmdForSite(c, site.Domain)
 				out, err := c.CombinedOutput()
 				combinedLog = append(combinedLog, []byte("==> ["+stage+"] "+label+"\n")...)
 				combinedLog = append(combinedLog, out...)
@@ -1264,6 +1270,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 				cCmd := exec.CommandContext(bctx, "sh", "-c", trimmedPost)
 				cCmd.Dir = targetDir
 				cCmd.Env = buildEnv
+				configureSiteCmdForSite(cCmd, site.Domain)
 				cOut, cErr := cCmd.CombinedOutput()
 				appendCombined(trimmedPost, string(cOut))
 				if cErr != nil {
@@ -1279,6 +1286,7 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 			buildCmd := exec.CommandContext(bctx, "sh", "-c", postCmd+"; (command -v pm2 >/dev/null 2>&1 && pm2 save || true)")
 			buildCmd.Dir = targetDir
 			buildCmd.Env = buildEnv
+			configureSiteCmdForSite(buildCmd, site.Domain)
 			out, buildErr := buildCmd.CombinedOutput()
 			combinedLog = out
 			if buildErr != nil {
@@ -1311,18 +1319,11 @@ func (s *Server) cloneGitRepoToSite(ctx context.Context, site *store.Site, repoU
 		})
 	}
 
-	// Langkah akhir mutlak untuk seluruh proyek PHP / Static: pastikan kepemilikan www-data:www-data, .env 0640, & izin tulis storage/cache
-	if runtime.GOOS != "windows" && (site.Kind == "php" || site.Kind == "static" || hasArtisan) {
+	// Langkah akhir mutlak untuk seluruh proyek: terapkan kepemilikan terisolasi situs, .env 0600/0640, & izin storage/cache
+	if runtime.GOOS != "windows" {
 		pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
 		defer pcancel()
-		permScript := fmt.Sprintf(
-			"chown -R www-data:www-data %q 2>/dev/null || true; chmod 755 /home/fikpanel /home/fikpanel/web %q %q/public 2>/dev/null || true; chmod 640 %q/.env %q/fikpanel-deploy.log 2>/dev/null || true; chmod -R 775 %q/storage %q/bootstrap/cache 2>/dev/null || true",
-			targetDir, targetDir, targetDir, targetDir, targetDir, targetDir, targetDir,
-		)
-		_ = exec.CommandContext(pctx, "sh", "-c", permScript).Run()
-		if site.Kind == "php" && site.PHPVersion != "" {
-			_ = exec.CommandContext(pctx, "systemctl", "reload", fmt.Sprintf("php%s-fpm", site.PHPVersion)).Run()
-		}
+		fixSiteWebPermissions(pctx, targetDir, site)
 	}
 
 	return nil
@@ -1412,7 +1413,7 @@ func (s *Server) extractBackupToSite(ctx context.Context, site *store.Site, arch
 	_ = os.MkdirAll(targetDir, 0o755)
 	_ = os.Remove(filepath.Join(site.RootPath, "index.html"))
 	_ = os.Remove(filepath.Join(site.RootPath, "index.php"))
-	_ = exec.CommandContext(ctx, "chown", "-R", "-h", "www-data:www-data", targetDir).Run()
+	_ = sites.ApplySitePermissions(ctx, site.Domain, targetDir)
 
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -1746,16 +1747,16 @@ func (s *Server) provisionLaravelSuperAdmin(ctx context.Context, site *store.Sit
 	}
 
 	phpBin := resolvePHPBinary(site.PHPVersion)
-	// Jika proyek menggunakan bezhansalleh/filament-shield, jalankan sebagai www-data untuk mengisolasi privilege
+	// Jika proyek menggunakan bezhansalleh/filament-shield, jalankan sebagai pengguna terisolasi situs untuk membatasi privilege
 	if rawComp, err := readRegularFileNoSymlink(filepath.Join(projectDir, "composer.json"), 2*1024*1024); err == nil && strings.Contains(strings.ToLower(string(rawComp)), "bezhansalleh/filament-shield") {
 		sctx, scancel := context.WithTimeout(ctx, 45*time.Second)
 		shieldCmd := exec.CommandContext(sctx, phpBin, "artisan", "shield:generate", "--all", "--panel=admin", "--no-interaction")
 		shieldCmd.Dir = projectDir
-		configureSiteCmdAsWebUser(shieldCmd)
+		configureSiteCmdForSite(shieldCmd, site.Domain)
 		if shieldCmd.Run() != nil {
 			shieldCmd2 := exec.CommandContext(sctx, phpBin, "artisan", "shield:generate", "--all", "--no-interaction")
 			shieldCmd2.Dir = projectDir
-			configureSiteCmdAsWebUser(shieldCmd2)
+			configureSiteCmdForSite(shieldCmd2, site.Domain)
 			_ = shieldCmd2.Run()
 		}
 		scancel()
@@ -1862,25 +1863,20 @@ echo "OK:" . $u->id;
 		"FIK_ADMIN_EMAIL="+adminEmail,
 		"FIK_ADMIN_PASS="+adminPass,
 	)
-	configureSiteCmdAsWebUser(cmd)
+	configureSiteCmdForSite(cmd, site.Domain)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("gagal membuat akun Super Admin: %s", strings.TrimSpace(string(out)))
 	}
 
-	// Pastikan permission cache & log tetap dimiliki oleh www-data tanpa mengikuti symlink
-	for _, sub := range []string{"storage", "bootstrap/cache"} {
-		subPath := filepath.Join(projectDir, sub)
-		if st, statErr := os.Lstat(subPath); statErr == nil && st.IsDir() {
-			_ = exec.CommandContext(pctx, "chown", "-R", "-h", "www-data:www-data", subPath).Run()
-		}
-	}
+	// Pastikan permission cache & log tetap dimiliki oleh pengguna terisolasi situs tanpa mengikuti symlink
+	_ = sites.ApplySitePermissions(pctx, site.Domain, projectDir)
 
 	return nil
 }
 
 // listLaravelAdminUsers mengambil daftar pengguna beserta role-nya dari proyek Laravel / Filament
-func listLaravelAdminUsers(ctx context.Context, projectDir, phpVersion string) ([]LaravelAdminUserItem, bool, bool) {
+func listLaravelAdminUsers(ctx context.Context, domain, projectDir, phpVersion string) ([]LaravelAdminUserItem, bool, bool) {
 	hasArtisan := false
 	isFilament := false
 	if _, err := os.Stat(filepath.Join(projectDir, "artisan")); err == nil {
@@ -1923,7 +1919,7 @@ echo json_encode($out);
 	defer cancel()
 	cmd := exec.CommandContext(lctx, resolvePHPBinary(phpVersion), "-r", phpScript)
 	cmd.Dir = projectDir
-	configureSiteCmdAsWebUser(cmd)
+	configureSiteCmdForSite(cmd, domain)
 	out, err := cmd.Output()
 	if err != nil {
 		return []LaravelAdminUserItem{}, hasArtisan, isFilament
@@ -1951,7 +1947,7 @@ func (s *Server) handleGetSiteLaravelAdmin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	projectDir := resolveSiteProjectDir(site)
-	users, isLaravel, isFilament := listLaravelAdminUsers(r.Context(), projectDir, site.PHPVersion)
+	users, isLaravel, isFilament := listLaravelAdminUsers(r.Context(), site.Domain, projectDir, site.PHPVersion)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":          true,
 		"is_laravel":  isLaravel,
@@ -1998,7 +1994,7 @@ func (s *Server) handleSaveSiteLaravelAdmin(w http.ResponseWriter, r *http.Reque
 
 	s.auditSite(r, "site.laravel.admin", site.Domain, true, fmt.Sprintf("Super Admin dibuat/diperbarui: %s", email))
 	projectDir := resolveSiteProjectDir(site)
-	users, isLaravel, isFilament := listLaravelAdminUsers(r.Context(), projectDir, site.PHPVersion)
+	users, isLaravel, isFilament := listLaravelAdminUsers(r.Context(), site.Domain, projectDir, site.PHPVersion)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":          true,
 		"is_laravel":  isLaravel,
@@ -2392,8 +2388,9 @@ func (s *Server) enrichSiteRuntimeMeta(ctx context.Context, site *store.Site, ng
 	site.HasCICD = hasCICD
 	site.CICDProvider = cicdProvider
 
-	// Deteksi status process manager terkelola (PM2 / systemd) serta Queue Worker Laravel
+	// Deteksi status process manager terkelola (PM2 / systemd), Queue Worker Laravel, dan isolasi pengguna Unix/PHP-FPM
 	site.ProcessManager, site.ProcessUnit, site.ProcessState, site.QueueWorkerEnabled = inspectSiteProcess(ctx, site)
+	site.UnixUser, site.Isolated, site.PHPPoolSocket = sites.InspectSiteIsolation(site)
 
 	// Lengkapi label framework saja tanpa mengubah kind/vhost secara diam-diam saat read-only listing
 	rt := discovery.DetectProjectRuntime(site.RootPath, site.Upstream, site.Domain)

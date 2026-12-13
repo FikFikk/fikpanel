@@ -257,7 +257,7 @@ func (m *Manager) Render(site *store.Site, cert *store.Certificate) (string, err
 		Kind:                  site.Kind,
 		Root:                  site.RootPath,
 		Upstream:              site.Upstream,
-		PHPSocket:             phpSocket(site.PHPVersion),
+		PHPSocket:             phpSocketForSite(site, m.mock),
 		ExtraConf:             extraTrim,
 		LogDir:                filepath.ToSlash(m.paths.LogDir),
 		ACMEWebroot:           filepath.ToSlash(m.paths.ACMEWebroot),

@@ -4184,7 +4184,23 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Query Params | `compose/logs`: `name` (wajib), `config_path` (opsional), `lines` (default `200`, maks `2000`) |
 | Request Body | `compose/action`: `{"name": "stack-a", "config_path": "/path/docker-compose.yml", "action": "up\|down\|restart\|stop\|start\|pull"}` |
 | Response | `compose/action` & `networks/prune`: HTTP 200 `{"ok": true, "message": "..."}`; `compose/logs`: HTTP 200 `{"logs": "..."}` |
-| Notes | `GET /api/docker/compose` otomatis menggabungkan hasil `docker compose ls --all --format json` di seluruh host dengan stack di `/www/dk_project`. Registri privat di `/api/docker/registries` dipersistensikan di SQLite (`docker.registries`) beserta eksekusi `docker login`/`docker logout` nyata. |
+| Notes | `GET /api/docker/compose` otomatis menggabungkan hasil `docker compose ls --all --format json` di seluruh host dengan stack di `/www/dk_project`. Registri privat di `/api/docker/registries` dipersistensikan terenkripsi AES-256-GCM di SQLite (`docker.registries`) beserta eksekusi `docker login`/`docker logout` nyata. |
+
+### 1.29 Isolasi Per-Situs & Enkripsi Rahasia at-Rest (v0.7.14)
+
+| Field | Detail |
+|---|---|
+| Method + Endpoint | `POST /api/sites/{id}/isolate` |
+| Auth Required | Yes (Cookie `panel_session`) |
+| Headers | `X-Panel-Request: 1` |
+| Query Params | Path param `{id}` (ID situs) |
+| Request Body | Tidak ada |
+| Response | HTTP 200 `{"ok": true, "id": 1, "domain": "app.example.com", "unix_user": "fik_app_example_com_a1b2c3", "isolated": true, "php_pool_socket": "/run/php/fikpanel-fik_app_example_com_a1b2c3.sock", "message": "..."}`; HTTP 400 bila `root_path` masih berada di direktori sistem bersama (mis. `/var/www/html`) |
+| Notes | Memigrasikan situs lawas (yang sebelumnya berjalan sebagai `www-data`) ke pengguna Unix khusus situs (`nologin`), menerapkan kepemilikan `<siteUser>:www-data` (`0750`, `other=0`), mengunci `.env`/`wp-config.php` ke `0600 <siteUser>:<siteUser>`, membuat pool PHP-FPM `pm = ondemand` dengan `open_basedir` & direktori sesi privat + validasi `php-fpm -t` (rollback otomatis bila gagal), lalu menerapkan ulang vhost Nginx. Status isolasi (`unix_user`, `isolated`, `php_pool_socket`) juga otomatis disertakan pada respons `GET /api/sites` dan `GET /api/sites/{id}`. Mencatat audit `site.isolate`. |
+
+| Field | Detail |
+|---|---|
+| Catatan Keamanan Penyimpanan | Seluruh kolom rahasia di SQLite (`databases.password`, `backup_configs.s3_secret_key`, `ai_providers.api_key`, `site_deploy_configs.webhook_secret`, `acme_dns_providers.credentials_json`, `cloudflare_configs.api_token`, dan kunci sensitif `settings` seperti `github_token`, `docker.registries`, `telegram_bot_token`, `smtp_password`) kini dienkripsi transparan at-rest menggunakan AES-256-GCM (`enc:v1:...`) dengan master key 256-bit eksternal `<dataDir>/.panel.key` (`0600`) di luar SQLite, serta migrasi otomatis baris plaintext lawas saat panel dinyalakan. |
 
 ---
 

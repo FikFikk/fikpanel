@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"fikpanel/internal/sites"
 	"fikpanel/internal/store"
 )
 
@@ -161,5 +162,66 @@ func TestSiteDeployConfigWebhookAndSchedulerRoutes(t *testing.T) {
 	}
 	if job := srv.findSiteLaravelSchedulerCron(t.Context(), site.Domain); job == nil || job.Enabled {
 		t.Fatalf("Cron Laravel Scheduler seharusnya nonaktif: %+v", job)
+	}
+}
+
+func TestIsolateSiteRoute(t *testing.T) {
+	srv, cookie, cleanup := setupTestServerWithCookie(t)
+	defer cleanup()
+
+	// 1. Situs dengan direktori bersama /var/www/html harus ditolak (HTTP 400) demi mencegah penguncian lintas situs
+	sharedSite, err := srv.store.CreateSite(t.Context(), &store.Site{
+		Domain:     "shared-root.example.com",
+		Aliases:    "[]",
+		Kind:       "php",
+		RootPath:   "/var/www/html",
+		PHPVersion: "8.3",
+		SSLMode:    "none",
+		Enabled:    1,
+	})
+	if err != nil {
+		t.Fatalf("Gagal membuat situs shared uji: %v", err)
+	}
+	reqShared := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/sites/%d/isolate", sharedSite.ID), nil)
+	reqShared.AddCookie(cookie)
+	reqShared.Header.Set("X-Panel-Request", "1")
+	wShared := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wShared, reqShared)
+	if wShared.Code != http.StatusBadRequest {
+		t.Fatalf("Isolasi pada /var/www/html seharusnya 400, didapat %d %s", wShared.Code, wShared.Body.String())
+	}
+
+	// 2. Situs dengan direktori khusus domain harus berhasil (HTTP 200) dan mengembalikan unix_user deterministik
+	dedicatedSite, err := srv.store.CreateSite(t.Context(), &store.Site{
+		Domain:     "isolated.example.com",
+		Aliases:    "[]",
+		Kind:       "php",
+		RootPath:   t.TempDir(),
+		PHPVersion: "8.3",
+		SSLMode:    "none",
+		Enabled:    1,
+	})
+	if err != nil {
+		t.Fatalf("Gagal membuat situs terisolasi uji: %v", err)
+	}
+	reqOK := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/sites/%d/isolate", dedicatedSite.ID), nil)
+	reqOK.AddCookie(cookie)
+	reqOK.Header.Set("X-Panel-Request", "1")
+	wOK := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wOK, reqOK)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("POST /api/sites/%d/isolate gagal: %d %s", dedicatedSite.ID, wOK.Code, wOK.Body.String())
+	}
+	var resp struct {
+		OK       bool   `json:"ok"`
+		UnixUser string `json:"unix_user"`
+		Isolated bool   `json:"isolated"`
+	}
+	if err := json.NewDecoder(wOK.Body).Decode(&resp); err != nil {
+		t.Fatalf("Decode respons isolasi gagal: %v", err)
+	}
+	wantUser := sites.SiteUnixUser(dedicatedSite.Domain)
+	if !resp.OK || resp.UnixUser != wantUser {
+		t.Fatalf("Respons isolasi tidak sesuai: %+v (ingin unix_user=%s)", resp, wantUser)
 	}
 }

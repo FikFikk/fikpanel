@@ -66,6 +66,7 @@ func (s *Store) ListAIProviders(ctx context.Context) ([]AIProvider, error) {
 		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.Model, &p.APIKey, &defInt, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("gagal membaca baris provider: %w", err)
 		}
+		p.APIKey = s.decryptOrFallback(p.APIKey)
 		p.IsDefault = defInt == 1
 		providers = append(providers, p)
 	}
@@ -86,6 +87,7 @@ func (s *Store) GetAIProvider(ctx context.Context, id int64) (*AIProvider, error
 	if err != nil {
 		return nil, fmt.Errorf("gagal membaca provider ID %d: %w", id, err)
 	}
+	p.APIKey = s.decryptOrFallback(p.APIKey)
 	p.IsDefault = defInt == 1
 	return &p, nil
 }
@@ -104,6 +106,7 @@ func (s *Store) GetDefaultAIProvider(ctx context.Context) (*AIProvider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gagal membaca provider default: %w", err)
 	}
+	p.APIKey = s.decryptOrFallback(p.APIKey)
 	p.IsDefault = defInt == 1
 	return &p, nil
 }
@@ -138,10 +141,15 @@ func (s *Store) CreateAIProvider(ctx context.Context, p *AIProvider) error {
 		defInt = 1
 	}
 
+	encKey, err := s.EncryptSecret(p.APIKey)
+	if err != nil {
+		return fmt.Errorf("gagal mengenkripsi API key provider: %w", err)
+	}
+
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO ai_providers (name, kind, base_url, model, api_key, is_default, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.Name, p.Kind, p.BaseURL, p.Model, p.APIKey, defInt, p.CreatedAt, p.UpdatedAt)
+		p.Name, p.Kind, p.BaseURL, p.Model, encKey, defInt, p.CreatedAt, p.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("gagal menyimpan provider baru: %w", err)
 	}
@@ -177,10 +185,14 @@ func (s *Store) UpdateAIProvider(ctx context.Context, p *AIProvider) error {
 	query := `UPDATE ai_providers SET name = ?, kind = ?, base_url = ?, model = ?, is_default = ?, updated_at = ?`
 	args := []interface{}{p.Name, p.Kind, p.BaseURL, p.Model, defInt, p.UpdatedAt}
 
-	// Hanya perbarui API key jika diisi (agar input kosong tidak menimpa kunci yang tersimpan)
+	// Hanya perbarui API key jika diisi (agar input kosong tidak menimpa kunci terenkripsi yang tersimpan)
 	if p.APIKey != "" {
+		encKey, err := s.EncryptSecret(p.APIKey)
+		if err != nil {
+			return fmt.Errorf("gagal mengenkripsi API key provider: %w", err)
+		}
 		query += `, api_key = ? WHERE id = ?`
-		args = append(args, p.APIKey, p.ID)
+		args = append(args, encKey, p.ID)
 	} else {
 		query += ` WHERE id = ?`
 		args = append(args, p.ID)

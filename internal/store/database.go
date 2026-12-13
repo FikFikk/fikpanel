@@ -48,6 +48,7 @@ func (s *Store) ListDatabases(ctx context.Context, engine string) ([]DatabaseRec
 		if err := rows.Scan(&d.ID, &d.Engine, &d.Name, &d.Username, &d.Password, &d.SizeBytes, &d.BackupCount, &d.Location, &d.Note, &d.CreatedAt); err != nil {
 			return nil, fmt.Errorf("gagal memindai baris database: %w", err)
 		}
+		d.Password = s.decryptOrFallback(d.Password)
 		list = append(list, d)
 	}
 	if list == nil {
@@ -66,6 +67,7 @@ func (s *Store) GetDatabaseByName(ctx context.Context, engine, name string) (*Da
 	if err != nil {
 		return nil, err
 	}
+	d.Password = s.decryptOrFallback(d.Password)
 	return &d, nil
 }
 
@@ -76,6 +78,11 @@ func (s *Store) CreateDatabase(ctx context.Context, d DatabaseRecord) (*Database
 		d.Location = "localhost"
 	}
 
+	encPass, err := s.EncryptSecret(d.Password)
+	if err != nil {
+		return nil, fmt.Errorf("gagal mengenkripsi sandi database: %w", err)
+	}
+
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO databases (engine, name, username, password, size_bytes, backup_count, location, note, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -84,7 +91,7 @@ func (s *Store) CreateDatabase(ctx context.Context, d DatabaseRecord) (*Database
 		   password = excluded.password,
 		   location = excluded.location,
 		   note = excluded.note`,
-		d.Engine, d.Name, d.Username, d.Password, d.SizeBytes, d.BackupCount, d.Location, d.Note, now)
+		d.Engine, d.Name, d.Username, encPass, d.SizeBytes, d.BackupCount, d.Location, d.Note, now)
 	if err != nil {
 		return nil, fmt.Errorf("gagal menambahkan database baru: %w", err)
 	}
@@ -110,9 +117,13 @@ func (s *Store) DeleteDatabase(ctx context.Context, engine, name string) error {
 	return nil
 }
 
-// UpdateDatabasePassword memperbarui kata sandi pengguna database
+// UpdateDatabasePassword memperbarui kata sandi pengguna database (terenkripsi AES-256-GCM)
 func (s *Store) UpdateDatabasePassword(ctx context.Context, engine, name, newPassword string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE databases SET password = ? WHERE engine = ? AND name = ?`, newPassword, engine, name)
+	encPass, err := s.EncryptSecret(newPassword)
+	if err != nil {
+		return fmt.Errorf("gagal mengenkripsi password database: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE databases SET password = ? WHERE engine = ? AND name = ?`, encPass, engine, name)
 	if err != nil {
 		return fmt.Errorf("gagal memperbarui password database: %w", err)
 	}
@@ -123,14 +134,18 @@ func (s *Store) UpdateDatabasePassword(ctx context.Context, engine, name, newPas
 	return nil
 }
 
-// UpdateDatabaseCredentials memperbarui username, password, dan host akses pada vault panel
+// UpdateDatabaseCredentials memperbarui username, password terenkripsi, dan host akses pada vault panel
 func (s *Store) UpdateDatabaseCredentials(ctx context.Context, engine, name, username, password, location string) error {
 	if location == "" {
 		location = "localhost"
 	}
+	encPass, err := s.EncryptSecret(password)
+	if err != nil {
+		return fmt.Errorf("gagal mengenkripsi kredensial database: %w", err)
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE databases SET username = ?, password = ?, location = ? WHERE engine = ? AND name = ?`,
-		username, password, location, engine, name)
+		username, encPass, location, engine, name)
 	if err != nil {
 		return fmt.Errorf("gagal memperbarui kredensial database: %w", err)
 	}

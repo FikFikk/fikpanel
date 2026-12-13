@@ -489,6 +489,71 @@ func (s *Server) handleToggleSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "id": id, "enabled": newState})
 }
 
+// handleIsolateSite memigrasikan situs ke pengguna Unix terisolasi (fik_<slug>_<hash>) beserta pool PHP-FPM dan izin ketat 0750/0600
+func (s *Server) handleIsolateSite(w http.ResponseWriter, r *http.Request) {
+	id, err := siteID(r)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	site, err := s.store.GetSite(r.Context(), id)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+
+	projectDir := sites.ProjectDirForSite(site)
+	if projectDir == "" || sites.IsSharedSystemRoot(projectDir) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": fmt.Sprintf("direktori proyek %q adalah direktori bersama atau kosong sehingga tidak dapat diisolasi; pindahkan situs ke direktori khusus domain terlebih dahulu", projectDir),
+		})
+		return
+	}
+
+	unixUser, err := sites.EnsureSiteUser(r.Context(), site.Domain, projectDir)
+	if err != nil {
+		s.auditSite(r, "site.isolate", site.Domain, false, err.Error())
+		writeSiteError(w, err)
+		return
+	}
+
+	poolSocket := ""
+	if site.Kind == "php" {
+		sock, poolErr := sites.EnsureSitePHPPool(r.Context(), site)
+		if poolErr != nil {
+			s.auditSite(r, "site.isolate", site.Domain, false, poolErr.Error())
+			writeSiteError(w, poolErr)
+			return
+		}
+		poolSocket = sock
+	}
+
+	if err := s.sites.Apply(r.Context(), site, ""); err != nil {
+		s.auditSite(r, "site.isolate", site.Domain, false, err.Error())
+		writeSiteError(w, err)
+		return
+	}
+
+	inspUser, isolated, inspSock := sites.InspectSiteIsolation(site)
+	if inspUser != "" && isolated {
+		unixUser = inspUser
+	}
+	if inspSock != "" {
+		poolSocket = inspSock
+	}
+
+	s.auditSite(r, "site.isolate", site.Domain, true, fmt.Sprintf("user=%s socket=%s", unixUser, poolSocket))
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":              true,
+		"id":              id,
+		"domain":          site.Domain,
+		"unix_user":       unixUser,
+		"isolated":        isolated || runtime.GOOS != "linux",
+		"php_pool_socket": poolSocket,
+		"message":         fmt.Sprintf("Isolasi situs %s aktif menggunakan pengguna %s", site.Domain, unixUser),
+	})
+}
+
 func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 	id, err := siteID(r)
 	if err != nil {

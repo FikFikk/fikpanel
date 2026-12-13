@@ -24,11 +24,15 @@ func (s *Store) SaveACMEDNSProvider(ctx context.Context, provider string, creds 
 	if err != nil {
 		return err
 	}
+	encRaw, err := s.EncryptSecret(string(raw))
+	if err != nil {
+		return err
+	}
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO acme_dns_providers (provider, credentials_json, updated_at)
 		 VALUES (?, ?, ?)
 		 ON CONFLICT(provider) DO UPDATE SET credentials_json = excluded.credentials_json, updated_at = excluded.updated_at`,
-		provider, string(raw), time.Now().Unix())
+		provider, encRaw, time.Now().Unix())
 	return err
 }
 
@@ -38,8 +42,9 @@ func (s *Store) GetACMEDNSProvider(ctx context.Context, provider string) (map[st
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT credentials_json FROM acme_dns_providers WHERE provider = ?`, provider).Scan(&raw)
 	if err == nil && strings.TrimSpace(raw) != "" {
+		plainRaw := s.decryptOrFallback(raw)
 		out := map[string]string{}
-		if jErr := json.Unmarshal([]byte(raw), &out); jErr == nil && len(out) > 0 {
+		if jErr := json.Unmarshal([]byte(plainRaw), &out); jErr == nil && len(out) > 0 {
 			return out, "saved", nil
 		}
 	}
@@ -48,6 +53,7 @@ func (s *Store) GetACMEDNSProvider(ctx context.Context, provider string) (map[st
 	if provider == "cloudflare" {
 		var token, email string
 		cfErr := s.db.QueryRowContext(ctx, `SELECT api_token, email FROM cloudflare_configs WHERE id = 1 AND connected = 1`).Scan(&token, &email)
+		token = s.decryptOrFallback(token)
 		if cfErr == nil && strings.TrimSpace(token) != "" {
 			out := map[string]string{}
 			if strings.TrimSpace(email) != "" {

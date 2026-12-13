@@ -1,0 +1,96 @@
+name: Security Gate & Quality CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Pemindaian kerentanan mingguan setiap Senin pukul 03:00 UTC
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-security-gate:
+    name: Go Test, Vet, Cross-Build & Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Go Vet Static Check
+        run: go vet ./...
+
+      - name: Go Unit & Integration Tests (Race Detector)
+        run: go test -race -count=1 ./...
+
+      - name: Verify Linux Cross-Compilation (amd64 & arm64)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+
+      - name: Install & Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Install & Run gosec (High Severity/Confidence)
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          # Kecualikan G204 (eksekusi CLI sistem), G304 (pembacaan path terkelola), dan G115 (konversi integer bit tervalidasi)
+          gosec -severity=high -confidence=high -exclude=G204,G304,G115 ./...
+
+  frontend-security-gate:
+    name: Svelte Check, XSS Lint & Dependency Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Frontend Dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Svelte TypeScript Check
+        working-directory: web
+        run: npm run check
+
+      - name: UI & XSS Security Linter (SEC001-SEC005)
+        working-directory: web
+        run: npm run lint:ui
+
+      - name: CSS Collision Check
+        working-directory: web
+        run: npm run check:css
+
+      - name: Verify Production Frontend Build
+        working-directory: web
+        run: npm run build
+
+      - name: Audit Production Dependencies (High/Critical)
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high

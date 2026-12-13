@@ -59,6 +59,7 @@ func (s *Store) ListBackupConfigs(ctx context.Context) ([]BackupConfig, error) {
 		); err != nil {
 			return nil, err
 		}
+		c.S3SecretKey = s.decryptOrFallback(c.S3SecretKey)
 		c.AutoCron = autoCron == 1
 		list = append(list, c)
 	}
@@ -87,6 +88,7 @@ func (s *Store) GetBackupConfig(ctx context.Context, id int64) (*BackupConfig, e
 		}
 		return nil, err
 	}
+	c.S3SecretKey = s.decryptOrFallback(c.S3SecretKey)
 	c.AutoCron = autoCron == 1
 	return &c, nil
 }
@@ -100,9 +102,13 @@ func (s *Store) CreateBackupConfig(ctx context.Context, c *BackupConfig) (int64,
 	if c.KeepCopies <= 0 {
 		c.KeepCopies = 5
 	}
+	encSecret, err := s.EncryptSecret(c.S3SecretKey)
+	if err != nil {
+		return 0, fmt.Errorf("enkripsi s3_secret_key gagal: %w", err)
+	}
 	query := `INSERT INTO backup_configs (name, target_type, target_name, storage_type, s3_endpoint, s3_bucket, s3_access_key, s3_secret_key, s3_region, keep_copies, auto_cron, created_at, updated_at) 
 	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	res, err := s.db.ExecContext(ctx, query, c.Name, c.TargetType, c.TargetName, c.StorageType, c.S3Endpoint, c.S3Bucket, c.S3AccessKey, c.S3SecretKey, c.S3Region, c.KeepCopies, autoCron, now, now)
+	res, err := s.db.ExecContext(ctx, query, c.Name, c.TargetType, c.TargetName, c.StorageType, c.S3Endpoint, c.S3Bucket, c.S3AccessKey, encSecret, c.S3Region, c.KeepCopies, autoCron, now, now)
 	if err != nil {
 		return 0, err
 	}

@@ -139,6 +139,11 @@ func (m *Manager) Apply(ctx context.Context, site *store.Site, previousDomain st
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
+	// Pastikan pool PHP-FPM khusus situs selalu selaras bila pengguna Unix terisolasi situs telah aktif
+	if !m.mock && site.Enabled == 1 && site.Kind == "php" && SiteUserExists(site.Domain) {
+		_, _ = EnsureSitePHPPool(ctx, site)
+	}
+
 	cert, err := m.store.GetCertificate(ctx, site.ID)
 	if err != nil {
 		return err
@@ -198,7 +203,13 @@ func (m *Manager) Remove(ctx context.Context, domain string) error {
 			return fmt.Errorf("gagal menghapus vhost: %w", err)
 		}
 	}
-	return m.nginx.ApplyChange(ctx)
+	if err := m.nginx.ApplyChange(ctx); err != nil {
+		return err
+	}
+	if !m.mock {
+		CleanupSiteIsolation(ctx, domain)
+	}
+	return nil
 }
 
 // EnsureRoot membuat direktori proyek dan berkas awal sesuai runtime bila belum ada
@@ -232,7 +243,12 @@ func (m *Manager) EnsureRoot(site *store.Site) error {
 	if err != nil {
 		return fmt.Errorf("gagal membaca direktori situs: %w", err)
 	}
+	projectDir := ProjectDirForSite(site)
 	if len(entries) > 0 {
+		// Terapkan ulang izin terisolasi bila situs sudah memiliki pengguna Unix khusus
+		if runtime.GOOS == "linux" && SiteUserExists(site.Domain) && !IsSharedSystemRoot(projectDir) {
+			_, _ = EnsureSiteUser(context.Background(), site.Domain, projectDir)
+		}
 		return nil
 	}
 
@@ -298,6 +314,11 @@ if __name__ == '__main__':
 	default:
 		index := filepath.Join(site.RootPath, "index.html")
 		_ = os.WriteFile(index, []byte(RenderWelcomePage(site.Domain)), 0o644)
+	}
+
+	// Buat pengguna Unix khusus dan terapkan isolasi direktori 0750 untuk setiap situs baru di Linux
+	if runtime.GOOS == "linux" && !IsSharedSystemRoot(projectDir) {
+		_, _ = EnsureSiteUser(context.Background(), site.Domain, projectDir)
 	}
 
 	return nil

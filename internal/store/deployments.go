@@ -55,6 +55,7 @@ func (s *Store) GetOrInitSiteDeployConfig(ctx context.Context, siteID int64) (*S
 		 FROM site_deploy_configs WHERE site_id = ?`, siteID,
 	).Scan(&cfg.SiteID, &cfg.WebhookSecret, &whEn, &autoOpt, &maintMode, &rebuildAssets, &cfg.Branch, &cfg.UpdatedAt)
 	if err == nil {
+		cfg.WebhookSecret = s.decryptOrFallback(cfg.WebhookSecret)
 		cfg.WebhookEnabled = whEn == 1
 		cfg.AutoOptimize = autoOpt == 1
 		cfg.MaintenanceMode = maintMode == 1
@@ -97,7 +98,11 @@ func (s *Store) SaveSiteDeployConfig(ctx context.Context, cfg *SiteDeployConfig)
 		}
 		return 0
 	}
-	_, err := s.db.ExecContext(ctx,
+	encSecret, err := s.EncryptSecret(cfg.WebhookSecret)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO site_deploy_configs
 		 (site_id, webhook_secret, webhook_enabled, auto_optimize, maintenance_mode, rebuild_assets, branch, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -109,7 +114,7 @@ func (s *Store) SaveSiteDeployConfig(ctx context.Context, cfg *SiteDeployConfig)
 		   rebuild_assets = excluded.rebuild_assets,
 		   branch = excluded.branch,
 		   updated_at = excluded.updated_at`,
-		cfg.SiteID, cfg.WebhookSecret, boolInt(cfg.WebhookEnabled), boolInt(cfg.AutoOptimize),
+		cfg.SiteID, encSecret, boolInt(cfg.WebhookEnabled), boolInt(cfg.AutoOptimize),
 		boolInt(cfg.MaintenanceMode), boolInt(cfg.RebuildAssets), strings.TrimSpace(cfg.Branch), cfg.UpdatedAt,
 	)
 	return err
