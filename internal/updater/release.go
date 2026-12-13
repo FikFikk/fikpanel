@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,9 +30,21 @@ const (
 	BinaryName = "fikpanel"
 
 	maxChecksumsBytes int64 = 64 << 10
+	maxAtomFeedBytes  int64 = 1 << 20
+	maxAPIBodyBytes   int64 = 2 << 20
 	maxArchiveBytes   int64 = 256 << 20
 	maxBinaryBytes    int64 = 512 << 20
 )
+
+// ReleaseItem merepresentasikan satu rilis FikPanel dari GitHub (Atom feed, REST API, atau redirect)
+type ReleaseItem struct {
+	TagName     string    `json:"tag_name"`
+	Name        string    `json:"name"`
+	Draft       bool      `json:"draft"`
+	Prerelease  bool      `json:"prerelease"`
+	PublishedAt time.Time `json:"published_at"`
+	HTMLURL     string    `json:"html_url"`
+}
 
 // releaseBaseURL adalah origin halaman dan aset rilis. Hanya dapat diganti saat kompilasi
 // (-ldflags "-X fikpanel/internal/updater.releaseBaseURL=...") untuk mirror atau pengujian;
@@ -52,7 +66,19 @@ type Client struct {
 	APIBaseURL string
 	Repo       string
 	UserAgent  string
+	Token      string        // token opsional khusus api.github.com (fallback env GITHUB_TOKEN / GH_TOKEN)
 	RetryDelay time.Duration // jeda awal retry (default 2 detik; dapat diperkecil saat unit test)
+}
+
+// apiToken mengembalikan token GitHub opsional untuk menaikkan kuota REST API dari 60 ke 5.000 req/jam
+func (c *Client) apiToken() string {
+	if tok := strings.TrimSpace(c.Token); tok != "" {
+		return tok
+	}
+	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(os.Getenv("GH_TOKEN"))
 }
 
 // newUpdaterTransport membangun http.Transport yang tahan terhadap latensi tinggi dan TLS handshake lambat ke GitHub.
@@ -138,7 +164,16 @@ func (c *Client) ResolveLatestTag(ctx context.Context) (string, error) {
 		}
 	}
 
-	// Fallback ke GitHub Releases API (api.github.com memakai POP/routing berbeda yang sering tetap lancar saat github.com lag)
+	// Fallback 1: Atom feed publik github.com/<repo>/releases.atom (bebas limit 60 req/jam REST API)
+	if items, atomErr := c.listReleasesAtom(ctx); atomErr == nil {
+		for _, it := range items {
+			if !it.Draft && !it.Prerelease && tagPattern.MatchString(it.TagName) {
+				return it.TagName, nil
+			}
+		}
+	}
+
+	// Fallback 2: GitHub Releases API (api.github.com memakai POP/routing berbeda yang sering tetap lancar saat github.com lag)
 	if c.APIBaseURL != "" && (c.BaseURL == releaseBaseURL || c.APIBaseURL != releaseAPIBaseURL) {
 		if tag, apiErr := c.resolveLatestTagAPI(ctx); apiErr == nil {
 			return tag, nil
@@ -201,6 +236,9 @@ func (c *Client) resolveLatestTagAPI(ctx context.Context) (string, error) {
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
 	req.Header.Set("Accept", "application/vnd.github+json")
+	if tok := c.apiToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 
 	resp, err := apiClient.Do(req)
 	if err != nil {
@@ -208,7 +246,7 @@ func (c *Client) resolveLatestTagAPI(ctx context.Context) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub API status %s", resp.Status)
+		return "", formatGitHubAPIError(resp)
 	}
 	var payload struct {
 		TagName    string `json:"tag_name"`
@@ -222,6 +260,223 @@ func (c *Client) resolveLatestTagAPI(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("tag API %q tidak valid", payload.TagName)
 	}
 	return payload.TagName, nil
+}
+
+// formatGitHubAPIError merangkum pesan galat GitHub REST API termasuk informasi reset rate limit
+func formatGitHubAPIError(resp *http.Response) error {
+	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
+		resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if resetRaw := resp.Header.Get("X-RateLimit-Reset"); resetRaw != "" {
+			if resetUnix, err := strconv.ParseInt(resetRaw, 10, 64); err == nil {
+				wait := time.Until(time.Unix(resetUnix, 0)).Round(time.Minute)
+				if wait < time.Minute {
+					wait = time.Minute
+				}
+				return fmt.Errorf("kuota GitHub REST API pada IP ini habis (%s; reset dalam ~%v)", resp.Status, wait)
+			}
+		}
+		return fmt.Errorf("kuota GitHub REST API pada IP ini habis (%s)", resp.Status)
+	}
+	return fmt.Errorf("GitHub API merespon dengan status: %s", resp.Status)
+}
+
+// parseReleasesAtom mengurai umpan Atom publik GitHub (releases.atom) menjadi daftar ReleaseItem
+func parseReleasesAtom(r io.Reader) ([]ReleaseItem, error) {
+	var feed struct {
+		Entries []struct {
+			ID      string `xml:"id"`
+			Updated string `xml:"updated"`
+			Title   string `xml:"title"`
+			Links   []struct {
+				Rel  string `xml:"rel,attr"`
+				Href string `xml:"href,attr"`
+			} `xml:"link"`
+		} `xml:"entry"`
+	}
+	if err := xml.NewDecoder(io.LimitReader(r, maxAtomFeedBytes)).Decode(&feed); err != nil {
+		return nil, fmt.Errorf("gagal mengurai Atom feed rilis: %w", err)
+	}
+
+	items := make([]ReleaseItem, 0, len(feed.Entries))
+	for _, entry := range feed.Entries {
+		var href, tag string
+		for _, lk := range entry.Links {
+			if lk.Href == "" {
+				continue
+			}
+			href = lk.Href
+			const marker = "/releases/tag/"
+			if idx := strings.LastIndex(lk.Href, marker); idx >= 0 {
+				rawTag := lk.Href[idx+len(marker):]
+				if cut := strings.IndexAny(rawTag, "?#"); cut >= 0 {
+					rawTag = rawTag[:cut]
+				}
+				if unesc, err := url.PathUnescape(rawTag); err == nil {
+					tag = strings.TrimSpace(unesc)
+				}
+				break
+			}
+		}
+		if tag == "" && entry.ID != "" {
+			if slash := strings.LastIndex(entry.ID, "/"); slash >= 0 {
+				tag = strings.TrimSpace(entry.ID[slash+1:])
+			}
+		}
+		if tag == "" {
+			continue
+		}
+		var pubAt time.Time
+		if ts := strings.TrimSpace(entry.Updated); ts != "" {
+			if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+				pubAt = parsed
+			}
+		}
+		title := strings.TrimSpace(entry.Title)
+		if title == "" {
+			title = tag
+		}
+		// Tag dengan tanda hubung (mis. v0.8.0-rc1) ditandai prerelease pada umpan Atom
+		isPre := strings.Contains(strings.TrimPrefix(tag, "v"), "-")
+		items = append(items, ReleaseItem{
+			TagName:     tag,
+			Name:        title,
+			Draft:       false,
+			Prerelease:  isPre,
+			PublishedAt: pubAt,
+			HTMLURL:     href,
+		})
+	}
+	return items, nil
+}
+
+// listReleasesAtom mengambil daftar rilis terbaru dari Atom feed publik github.com tanpa memakai kuota REST API
+func (c *Client) listReleasesAtom(ctx context.Context) ([]ReleaseItem, error) {
+	if strings.TrimSpace(c.BaseURL) == "" {
+		return nil, errors.New("BaseURL rilis kosong")
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			if err := c.retryWait(ctx, attempt-1); err != nil {
+				return nil, err
+			}
+		}
+		baseClient := c.clientForAttempt(attempt)
+		atomClient := *baseClient
+		atomClient.Timeout = 20 * time.Second
+
+		feedURL := strings.TrimRight(c.BaseURL, "/") + "/" + c.Repo + "/releases.atom"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", c.UserAgent)
+		req.Header.Set("Accept", "application/atom+xml, application/xml;q=0.9, */*;q=0.8")
+
+		resp, err := atomClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("gagal mengunduh Atom feed rilis: %w", err)
+			continue
+		}
+		items, parseErr := func() ([]ReleaseItem, error) {
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
+				return nil, fmt.Errorf("Atom feed GitHub merespon status %s", resp.Status)
+			}
+			return parseReleasesAtom(resp.Body)
+		}()
+		if parseErr == nil && len(items) > 0 {
+			return items, nil
+		}
+		if parseErr != nil {
+			lastErr = parseErr
+		} else {
+			lastErr = errors.New("Atom feed rilis kosong")
+		}
+	}
+	return nil, lastErr
+}
+
+// listReleasesAPI mengambil arsip rilis melalui GitHub REST API (mendukung GITHUB_TOKEN opsional)
+func (c *Client) listReleasesAPI(ctx context.Context, perPage int) ([]ReleaseItem, error) {
+	if strings.TrimSpace(c.APIBaseURL) == "" {
+		return nil, errors.New("APIBaseURL tidak dikonfigurasi")
+	}
+	if perPage <= 0 || perPage > 100 {
+		perPage = 30
+	}
+	baseClient := c.clientForAttempt(1)
+	apiClient := *baseClient
+	apiClient.Timeout = 15 * time.Second
+
+	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=%d", strings.TrimRight(c.APIBaseURL, "/"), c.Repo, perPage)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if tok := c.apiToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("koneksi ke GitHub API gagal: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, formatGitHubAPIError(resp)
+	}
+
+	var releases []ReleaseItem
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAPIBodyBytes)).Decode(&releases); err != nil {
+		return nil, fmt.Errorf("gagal mengurai data JSON rilis: %w", err)
+	}
+	return releases, nil
+}
+
+// ListReleases mengambil daftar rilis dengan strategi tahan rate-limit untuk pemakaian massal:
+// - Mode standar (fetchAll=false): utamakan Atom feed github.com (0 kuota API), fallback ke REST API, lalu redirect latest.
+// - Mode arsip penuh (fetchAll=true): utamakan REST API (dengan GITHUB_TOKEN opsional), fallback otomatis ke Atom feed bila kena 403/429.
+func (c *Client) ListReleases(ctx context.Context, fetchAll bool) ([]ReleaseItem, string, error) {
+	var firstErr error
+	if fetchAll {
+		if items, err := c.listReleasesAPI(ctx, 50); err == nil && len(items) > 0 {
+			return items, "api", nil
+		} else if err != nil {
+			firstErr = err
+		}
+		if items, err := c.listReleasesAtom(ctx); err == nil && len(items) > 0 {
+			return items, "atom-fallback", nil
+		}
+	} else {
+		if items, err := c.listReleasesAtom(ctx); err == nil && len(items) > 0 {
+			return items, "atom", nil
+		} else if err != nil {
+			firstErr = err
+		}
+		if items, err := c.listReleasesAPI(ctx, 15); err == nil && len(items) > 0 {
+			return items, "api", nil
+		} else if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	// Fallback terakhir: ambil rilis stabil terbaru via redirect /releases/latest agar CLI tidak pernah lumpuh
+	if tag, err := c.ResolveLatestTag(ctx); err == nil && tag != "" {
+		return []ReleaseItem{{
+			TagName: tag,
+			Name:    "FikPanel " + tag,
+			HTMLURL: strings.TrimRight(c.BaseURL, "/") + "/" + c.Repo + "/releases/tag/" + url.PathEscape(tag),
+		}}, "redirect", nil
+	}
+
+	if firstErr != nil {
+		return nil, "", firstErr
+	}
+	return nil, "", errors.New("tidak dapat memuat daftar rilis dari GitHub")
 }
 
 // DownloadURL membangun URL unduhan aset untuk tag tertentu.

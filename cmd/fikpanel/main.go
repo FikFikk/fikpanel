@@ -28,7 +28,7 @@ import (
 
 var (
 	// version menyimpan informasi versi rilis saat kompilasi
-	version = "0.7.14"
+	version = "0.7.15"
 )
 
 func main() {
@@ -622,45 +622,12 @@ func runDiscover(args []string) {
 }
 
 // GitHubReleaseItem merepresentasikan satu entri rilis dari GitHub Releases API
-type GitHubReleaseItem struct {
-	TagName     string    `json:"tag_name"`
-	Name        string    `json:"name"`
-	Draft       bool      `json:"draft"`
-	Prerelease  bool      `json:"prerelease"`
-	PublishedAt time.Time `json:"published_at"`
-	HTMLURL     string    `json:"html_url"`
-}
-
-// fetchGitHubReleases mengambil daftar rilis resmi dari repositori GitHub
-func fetchGitHubReleases() ([]GitHubReleaseItem, error) {
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
-	req, err := http.NewRequest("GET", "https://api.github.com/repos/FikFikk/fikpanel/releases", nil)
-	if err != nil {
-		return nil, fmt.Errorf("gagal membuat permintaan HTTP: %w", err)
-	}
-
-	req.Header.Set("User-Agent", "FikPanel-CLI/"+version)
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("koneksi ke GitHub API gagal: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API merespon dengan status: %s", resp.Status)
-	}
-
-	var releases []GitHubReleaseItem
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return nil, fmt.Errorf("gagal mengurai data JSON rilis: %w", err)
-	}
-
-	return releases, nil
+// fetchGitHubReleases mengambil daftar rilis resmi FikPanel melalui klien updater tahan rate-limit (Atom feed -> REST API -> redirect)
+func fetchGitHubReleases(fetchAll bool) ([]updater.ReleaseItem, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	cli := updater.NewClient("FikPanel-CLI/" + version)
+	return cli.ListReleases(ctx, fetchAll)
 }
 
 // runVersions menampilkan daftar versi rilis yang tersedia di GitHub Releases
@@ -683,12 +650,15 @@ func runVersions(args []string) {
 	fmt.Println("             Daftar Rilis FikPanel yang Tersedia (GitHub)                 ")
 	fmt.Println("==========================================================================")
 	fmt.Printf("[*] Versi terpasang saat ini : v%s\n", version)
-	fmt.Println("[*] Menghubungi GitHub Releases API...")
+	fmt.Println("[*] Memuat daftar rilis resmi GitHub...")
 
-	releases, err := fetchGitHubReleases()
+	releases, source, err := fetchGitHubReleases(showAll)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Gagal memuat daftar rilis: %v\n", err)
 		os.Exit(1)
+	}
+	if source == "atom-fallback" {
+		fmt.Println("[i] Kuota GitHub REST API pada IP ini sedang terbatas; menampilkan rilis terbaru dari Atom feed publik.")
 	}
 
 	if len(releases) == 0 {
@@ -752,13 +722,13 @@ func runVersions(args []string) {
 
 func runUpdateCheck() {
 	fmt.Println("[*] Memeriksa ketersediaan pembaruan FikPanel...")
-	releases, err := fetchGitHubReleases()
+	releases, _, err := fetchGitHubReleases(false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Gagal memeriksa rilis terbaru: %v\n", err)
 		return
 	}
 
-	var latest *GitHubReleaseItem
+	var latest *updater.ReleaseItem
 	for i := range releases {
 		if !releases[i].Draft && !releases[i].Prerelease {
 			latest = &releases[i]
@@ -777,7 +747,9 @@ func runUpdateCheck() {
 	}
 
 	fmt.Printf("[!] Pembaruan tersedia: v%s -> %s (%s)\n", version, latest.TagName, latest.Name)
-	fmt.Printf("    Tanggal rilis : %s\n", latest.PublishedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	if !latest.PublishedAt.IsZero() {
+		fmt.Printf("    Tanggal rilis : %s\n", latest.PublishedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	}
 	fmt.Printf("    Tautan rilis  : %s\n\n", latest.HTMLURL)
 	fmt.Println("Jalankan perintah berikut untuk memperbarui secara otomatis:")
 	fmt.Println("  fikpanel update")

@@ -107,3 +107,74 @@ func TestDownloadRetryAndNoRetryOn404(t *testing.T) {
 		t.Fatalf("404 seharusnya langsung gagal tanpa retry: err=%v hits=%d", err, hits.Load())
 	}
 }
+
+func TestListReleasesAtomPrimaryAndRateLimitFallback(t *testing.T) {
+	const sampleAtom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from fikpanel</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v0.7.15</id>
+    <updated>2026-12-13T05:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/FikFikk/fikpanel/releases/tag/v0.7.15"/>
+    <title>FikPanel v0.7.15</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v0.7.14</id>
+    <updated>2026-12-13T04:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/FikFikk/fikpanel/releases/tag/v0.7.14"/>
+    <title>FikPanel v0.7.14</title>
+  </entry>
+</feed>`
+
+	var apiHits atomic.Int32
+	var gotAuth string
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/FikFikk/fikpanel/releases.atom" {
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(sampleAtom))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer webSrv.Close()
+
+	rateLimitedAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer rateLimitedAPI.Close()
+
+	cli := NewClient("test-updater")
+	cli.BaseURL = webSrv.URL
+	cli.APIBaseURL = rateLimitedAPI.URL
+	cli.Token = "ghp_test_token_123"
+	cli.HTTP = webSrv.Client()
+	cli.IPv4HTTP = rateLimitedAPI.Client()
+	cli.RetryDelay = 10 * time.Millisecond
+
+	// 1. Mode default (fetchAll=false) wajib memakai Atom feed tanpa menyentuh api.github.com (0 hit API)
+	items, src, err := cli.ListReleases(context.Background(), false)
+	if err != nil {
+		t.Fatalf("ListReleases(false) gagal: %v", err)
+	}
+	if src != "atom" || len(items) != 2 || items[0].TagName != "v0.7.15" || apiHits.Load() != 0 {
+		t.Fatalf("Hasil Atom tidak sesuai: src=%q len=%d first=%+v apiHits=%d", src, len(items), items[0], apiHits.Load())
+	}
+
+	// 2. Mode arsip (--all) saat REST API 403 rate-limit wajib meneruskan Authorization dan fallback mulus ke Atom feed
+	itemsAll, srcAll, err := cli.ListReleases(context.Background(), true)
+	if err != nil {
+		t.Fatalf("ListReleases(true) seharusnya fallback ke Atom saat API 403: %v", err)
+	}
+	if srcAll != "atom-fallback" || len(itemsAll) != 2 || gotAuth != "Bearer ghp_test_token_123" {
+		t.Fatalf("Fallback --all tidak sesuai: src=%q len=%d auth=%q", srcAll, len(itemsAll), gotAuth)
+	}
+
+	// 3. ResolveLatestTag saat /releases/latest 503 dan REST API 403 tetap sukses lewat Atom feed
+	tag, err := cli.ResolveLatestTag(context.Background())
+	if err != nil || tag != "v0.7.15" {
+		t.Fatalf("ResolveLatestTag Atom fallback gagal: tag=%q err=%v", tag, err)
+	}
+}

@@ -3393,10 +3393,10 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Method + Endpoint | `GET /api/settings/updater/status`, `GET /api/settings/updater/check`, `POST /api/settings/updater/run`, `POST /api/settings/updater/autoupdate`         |
 | Auth Required     | Yes (Cookie `panel_session`)                                                                                                                             |
 | Headers           | `Content-Type: application/json`, `X-Panel-Request: 1` (untuk `POST`)                                                                                    |
-| Query Params      | Tidak ada                                                                                                                                                |
+| Query Params      | `check`: `force=1` (opsional, melewati cache versi 2 menit)                                                                                              |
 | Request Body      | `run`: `{"target": "latest"}`; `autoupdate`: `{"enabled": true}`                                                                                         |
 | Response          | HTTP 200 status auto-update timer & log terakhir / hasil cek rilis GitHub (`latest_tag`, `update_available`, `release_url`) / konfirmasi eksekusi update |
-| Notes             | Antarmuka API resmi untuk Update Center GUI yang terhubung langsung ke paket `internal/updater` (SHA-256 verified + rollback).                           |
+| Notes             | Antarmuka API resmi untuk Update Center GUI (`internal/updater`: SHA-256 verified + rollback + resolusi tag tahan rate-limit via redirect `/releases/latest` -> Atom feed -> API + cache 2 menit). |
 
 | Field             | Detail                                                                                                                                                                                                                      |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

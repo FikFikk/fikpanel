@@ -1219,20 +1219,45 @@ func (s *Server) handleGetUpdaterStatus(w http.ResponseWriter, r *http.Request) 
 }
 
 // handleCheckUpdaterRelease memeriksa tag rilis stabil terbaru di GitHub tanpa membentur rate-limit API
-func (s *Server) handleCheckUpdaterRelease(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+var (
+	updaterReleaseCacheMu  sync.Mutex
+	updaterReleaseCacheTag string
+	updaterReleaseCacheAt  time.Time
+)
 
-	client := updater.NewClient("FikPanel-Dashboard/" + s.Version())
-	latestTag, err := client.ResolveLatestTag(ctx)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":               false,
-			"current_version":  s.Version(),
-			"update_available": false,
-			"error":            err.Error(),
-		})
-		return
+func (s *Server) handleCheckUpdaterRelease(w http.ResponseWriter, r *http.Request) {
+	forceRefresh := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+
+	// Gunakan cache 2 menit agar penyegaran halaman Pengaturan berulang tidak membebani upstream GitHub
+	var latestTag string
+	if !forceRefresh {
+		updaterReleaseCacheMu.Lock()
+		if updaterReleaseCacheTag != "" && time.Since(updaterReleaseCacheAt) < 2*time.Minute {
+			latestTag = updaterReleaseCacheTag
+		}
+		updaterReleaseCacheMu.Unlock()
+	}
+
+	if latestTag == "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+
+		client := updater.NewClient("FikPanel-Dashboard/" + s.Version())
+		tag, err := client.ResolveLatestTag(ctx)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"ok":               false,
+				"current_version":  s.Version(),
+				"update_available": false,
+				"error":            err.Error(),
+			})
+			return
+		}
+		latestTag = tag
+		updaterReleaseCacheMu.Lock()
+		updaterReleaseCacheTag = latestTag
+		updaterReleaseCacheAt = time.Now()
+		updaterReleaseCacheMu.Unlock()
 	}
 
 	hasUpdate := updater.CompareVersions(s.Version(), latestTag) < 0
