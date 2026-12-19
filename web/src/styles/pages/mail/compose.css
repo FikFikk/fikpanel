@@ -1,0 +1,62 @@
+/* Modal tulis/balas/teruskan email */
+@layer pages {
+  .pg-mail-compose {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+
+    .addr-row {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .addr-row__input {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .body-textarea {
+      min-height: 240px;
+      resize: vertical;
+      font-family: var(--font-sans);
+      line-height: 1.6;
+    }
+
+    .dropzone {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      padding: var(--space-3);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-md);
+      background: var(--bg-inset);
+
+      &.is-over {
+        border-color: var(--accent);
+        background: var(--tint-accent);
+      }
+    }
+
+    .file-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+
+    .file-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+      padding: 2px var(--space-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      font-size: var(--text-xs);
+    }
+
+    .file-input-hidden {
+      display: none;
+    }
+  }
+}

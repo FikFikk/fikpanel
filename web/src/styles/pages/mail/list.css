@@ -1,0 +1,192 @@
+/* Panel tengah Webmail: pencarian, aksi massal & daftar pesan virtual */
+@layer pages {
+  .pg-mail-list {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+
+    .list-head {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      padding: var(--space-3);
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-surface);
+    }
+
+    .search-row {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+    }
+
+    .search-input-box {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .filter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+    }
+
+    .filter-chips {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+    }
+
+    .bulk-bar {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      padding: var(--space-2) var(--space-3);
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border);
+      font-size: var(--text-xs);
+    }
+
+    .bulk-count {
+      margin-right: auto;
+      font-weight: var(--weight-semibold);
+      color: var(--text);
+    }
+
+    .list-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      position: relative;
+    }
+
+    .virtual-spacer {
+      position: relative;
+      width: 100%;
+      height: var(--list-h, 0px);
+    }
+
+    .msg-row {
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 74px;
+      transform: translateY(var(--row-y, 0px));
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: var(--space-2);
+      padding: var(--space-2) var(--space-3);
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      cursor: pointer;
+      transition: background var(--duration-fast) ease;
+
+      &:hover {
+        background: var(--bg-hover);
+      }
+
+      &.is-active {
+        background: var(--bg-active);
+        box-shadow: inset 3px 0 0 var(--accent);
+      }
+
+      &.is-unread .row-sender,
+      &.is-unread .row-subject {
+        color: var(--text);
+        font-weight: var(--weight-semibold);
+      }
+    }
+
+    .row-checks {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .row-main {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      text-align: left;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+      color: inherit;
+    }
+
+    .row-top {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .row-sender {
+      flex: 1;
+      min-width: 0;
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .row-subject {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .row-meta {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+      font-size: var(--text-2xs);
+      color: var(--text-subtle);
+    }
+
+    .row-icons {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .star-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-subtle);
+      cursor: pointer;
+      padding: 2px;
+      line-height: 1;
+
+      &.is-starred {
+        color: var(--warning);
+      }
+    }
+
+    .list-foot {
+      padding: var(--space-3);
+      text-align: center;
+    }
+
+    .list-skeletons {
+      padding: var(--space-3);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+
+    .sk-row {
+      height: 58px;
+    }
+  }
+}

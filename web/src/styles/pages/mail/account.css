@@ -1,0 +1,51 @@
+/* Modal tambah/edit akun IMAP & SMTP + autoconfig */
+@layer pages {
+  .pg-mail-account {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--space-3);
+    }
+
+    .grid-endpoint {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 92px 130px;
+      gap: var(--space-2);
+    }
+
+    .autoconfig-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .section-title {
+      margin: 0 0 var(--space-2);
+      font-size: var(--text-xs);
+      font-weight: var(--weight-semibold);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+    }
+
+    @media (max-width: 640px) {
+      .grid-2,
+      .grid-endpoint {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+  }
+}
