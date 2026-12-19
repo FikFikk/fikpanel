@@ -33,6 +33,7 @@ type Service struct {
 	msgs    *lru[*parsedMessage]
 	folders *lru[[]Folder]
 	proxy   *ImageProxy
+	watcher *Watcher
 
 	sendMu  sync.Mutex
 	sendLim map[int64]*rate.Limiter
@@ -68,6 +69,7 @@ func NewService(opts Options) (*Service, error) {
 	s.pool = newPool(func(ctx context.Context, a Account) (*pooledConn, error) {
 		return s.dialIMAP(ctx, a, &imapclient.Options{})
 	}, 3, 30*time.Second, 5*time.Minute)
+	s.watcher = newWatcher(s)
 	go s.janitor()
 	return s, nil
 }
@@ -89,6 +91,7 @@ func (s *Service) janitor() {
 func (s *Service) Close() {
 	s.closeOnce.Do(func() {
 		close(s.stop)
+		s.watcher.close()
 		s.pool.Close()
 	})
 }
@@ -100,6 +103,12 @@ func (s *Service) Forget(accountID int64) {
 	s.uids.DeletePrefix(prefix)
 	s.msgs.DeletePrefix(prefix)
 	s.folders.DeletePrefix(prefix)
+	s.watcher.drop(prefix)
+}
+
+// Watch berlangganan event realtime INBOX akun; panggil cancel saat stream SSE selesai
+func (s *Service) Watch(a Account) (<-chan Event, func()) {
+	return s.watcher.Subscribe(a)
 }
 
 // Proxy mengembalikan proxy gambar bertanda tangan milik Service
