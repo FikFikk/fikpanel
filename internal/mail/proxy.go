@@ -33,6 +33,7 @@ type ImageProxy struct {
 	client  *http.Client
 	ttl     time.Duration
 	limiter *rate.Limiter
+	sem     chan struct{}
 }
 
 // NewImageProxy membuat proxy dengan kunci acak per proses (tautan lama otomatis mati saat restart)
@@ -44,7 +45,13 @@ func NewImageProxy(client *http.Client) (*ImageProxy, error) {
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("gagal membuat kunci proxy gambar: %w", err)
 	}
-	return &ImageProxy{key: key, client: client, ttl: time.Hour, limiter: rate.NewLimiter(rate.Limit(40), 120)}, nil
+	return &ImageProxy{
+		key:     key,
+		client:  client,
+		ttl:     time.Hour,
+		limiter: rate.NewLimiter(rate.Limit(20), 40),
+		sem:     make(chan struct{}, 8),
+	}, nil
 }
 
 // sign menghitung tanda tangan HMAC-SHA256 atas waktu kedaluwarsa dan URL mentah
@@ -88,6 +95,13 @@ func (p *ImageProxy) Verify(q url.Values, now time.Time) (string, error) {
 // Serve mengambil gambar lewat klien anti-SSRF lalu menulisnya dengan header terkunci
 func (p *ImageProxy) Serve(ctx context.Context, w http.ResponseWriter, rawURL string) error {
 	if !p.limiter.Allow() {
+		return ErrRateLimited
+	}
+	// Batasi buffering gambar bersamaan maksimal 8 request agar pemakaian RAM tetap terkendali
+	select {
+	case p.sem <- struct{}{}:
+		defer func() { <-p.sem }()
+	default:
 		return ErrRateLimited
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)

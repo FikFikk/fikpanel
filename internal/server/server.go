@@ -38,6 +38,7 @@ import (
 	"fikpanel/web"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/time/rate"
 )
 
 // Server mengelola siklus hidup HTTP router dan middleware unprivileged
@@ -64,7 +65,11 @@ type Server struct {
 	termSecrets      *terminal.SecretBox
 	sshPool          *terminal.SSHPool
 	mail             *mail.Service
-	limiter          *RateLimiter
+	// Rate limiter per user untuk probe akun dan autoconfig webmail
+	mailLimMu         sync.Mutex
+	mailProbeLim      map[int64]*rate.Limiter
+	mailAutoconfigLim map[int64]*rate.Limiter
+	limiter           *RateLimiter
 	mcpLimiter       *RateLimiter
 	version          string
 
@@ -167,6 +172,8 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 		sshPool:          terminal.NewSSHPool(s, 5*time.Minute),
 		limiter:          NewRateLimiter(),
 		mcpLimiter:       NewRateLimiter(),
+		mailProbeLim:     make(map[int64]*rate.Limiter),
+		mailAutoconfigLim: make(map[int64]*rate.Limiter),
 	}
 	srv.bgCtx, srv.bgCancel = context.WithCancel(context.Background())
 	// Gateway webmail: dial IMAP/SMTP lewat guard IP anti-SSRF, proxy gambar lewat klien yang memblokir IP privat

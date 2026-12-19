@@ -142,22 +142,23 @@ export function buildForwardDraft(msg: MailMessage, folder: string, signature: s
   };
 }
 
-// Muat draf tersimpan dari server IMAP ke formulir compose
-export function buildEditDraft(msg: MailMessage): ComposeDraft {
+// Muat draf tersimpan dari server IMAP ke formulir compose sambil menjaga Bcc & lampiran lama
+export function buildEditDraft(msg: MailMessage, folder: string): ComposeDraft {
+  const nonInlineCount = msg.attachments.filter((a) => !a.inline).length;
   return {
     mode: 'draft',
     to: formatAddressList(msg.to),
     cc: formatAddressList(msg.cc),
-    bcc: '',
+    bcc: formatAddressList(msg.bcc ?? []),
     subject: msg.subject || '',
     text: msg.text || '',
     in_reply_to: msg.in_reply_to || '',
     references: [...msg.references],
     reply_folder: '',
     reply_uid: 0,
-    forward_folder: '',
-    forward_uid: 0,
-    forward_attachments_count: 0,
+    forward_folder: nonInlineCount > 0 ? folder : '',
+    forward_uid: nonInlineCount > 0 ? msg.uid : 0,
+    forward_attachments_count: nonInlineCount,
     draft_uid: msg.uid,
   };
 }

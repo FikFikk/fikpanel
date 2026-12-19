@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"fikpanel/internal/mail"
 	"fikpanel/internal/store"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -89,6 +91,30 @@ func readMailJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return nil
 }
 
+// allowMailProbe membatasi probe/create/update akun webmail (10/menit burst 10 per user)
+func (s *Server) allowMailProbe(userID int64) bool {
+	s.mailLimMu.Lock()
+	defer s.mailLimMu.Unlock()
+	l, ok := s.mailProbeLim[userID]
+	if !ok {
+		l = rate.NewLimiter(rate.Every(6*time.Second), 10)
+		s.mailProbeLim[userID] = l
+	}
+	return l.Allow()
+}
+
+// allowMailAutoconfig membatasi pencarian autoconfig DNS/probe lokal (20/menit burst 20 per user)
+func (s *Server) allowMailAutoconfig(userID int64) bool {
+	s.mailLimMu.Lock()
+	defer s.mailLimMu.Unlock()
+	l, ok := s.mailAutoconfigLim[userID]
+	if !ok {
+		l = rate.NewLimiter(rate.Every(3*time.Second), 20)
+		s.mailAutoconfigLim[userID] = l
+	}
+	return l.Allow()
+}
+
 // writeMailError memetakan sentinel error ke status HTTP; login IMAP gagal = 422 agar sesi panel tidak dianggap habis
 func writeMailError(w http.ResponseWriter, err error) {
 	status, msg := http.StatusInternalServerError, "operasi webmail gagal"
@@ -96,7 +122,7 @@ func writeMailError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrMailAccountNotFound):
 		status, msg = http.StatusNotFound, store.ErrMailAccountNotFound.Error()
 	case errors.Is(err, mail.ErrNotFound):
-		status, msg = http.StatusNotFound, err.Error()
+		status, msg = http.StatusNotFound, "pesan atau folder tidak ditemukan"
 	case errors.Is(err, store.ErrMailAccountExists):
 		status, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, mail.ErrBlockedHost):
@@ -172,6 +198,10 @@ func (s *Server) handleMailCreateAccount(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	if !s.allowMailProbe(user.ID) {
+		writeMailError(w, mail.ErrRateLimited)
+		return
+	}
 	var in mailAccountInput
 	if err := readMailJSON(w, r, &in); err != nil {
 		writeMailError(w, err)
@@ -210,6 +240,10 @@ func sameMailCredentialsTarget(cur, next *store.MailAccount) bool {
 func (s *Server) handleMailUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	user, cur, ok := s.mailAccountFromPath(w, r)
 	if !ok {
+		return
+	}
+	if !s.allowMailProbe(user.ID) {
+		writeMailError(w, mail.ErrRateLimited)
 		return
 	}
 	var in mailAccountInput
@@ -265,6 +299,10 @@ func (s *Server) handleMailTestAccount(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.allowMailProbe(user.ID) {
+		writeMailError(w, mail.ErrRateLimited)
+		return
+	}
 	var in mailAccountInput
 	if err := readMailJSON(w, r, &in); err != nil {
 		writeMailError(w, err)
@@ -292,7 +330,12 @@ func (s *Server) handleMailTestAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMailAutoconfig(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.mailCurrentUser(w, r); !ok {
+	user, ok := s.mailCurrentUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.allowMailAutoconfig(user.ID) {
+		writeMailError(w, mail.ErrRateLimited)
 		return
 	}
 	var in struct {
@@ -588,8 +631,11 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n := len(req.Out.To) + len(req.Out.Cc) + len(req.Out.Bcc)
-	_ = s.store.RecordAudit(r.Context(), "user", "mail.send", acc.Email, true,
+	// Jalankan audit dengan konteks terpisah agar tetap tercatat walau klien memutus koneksi setelah SMTP sukses
+	auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	_ = s.store.RecordAudit(auditCtx, "user", "mail.send", acc.Email, true,
 		fmt.Sprintf("Email terkirim ke %d penerima (Message-ID %s)", n, res.MessageID), &user.ID)
+	cancelAudit()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message_id": res.MessageID, "warnings": res.Warnings})
 }
 

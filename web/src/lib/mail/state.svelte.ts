@@ -865,6 +865,13 @@ export class MailState {
       if (this.es !== es || this.destroyed) return;
       this.liveStatus = es.readyState === EventSource.CLOSED ? 'error' : 'reconnecting';
     });
+    // Hentikan reconnect otomatis saat server mengirim error fatal (auth/blokir/validasi)
+    es.addEventListener('fatal', () => {
+      if (this.es !== es || this.destroyed) return;
+      this.liveStatus = 'error';
+      es.close();
+      this.es = null;
+    });
   }
 
   private disconnectEvents() {
@@ -888,6 +895,7 @@ export class MailState {
     }
     const folder = this.activeFolder;
     const unread = this.unreadOnly;
+    const ver = this.listVersion;
 
     this.headCtl?.abort();
     const ctl = new AbortController();
@@ -909,8 +917,14 @@ export class MailState {
         this.activeAccountId !== id ||
         this.activeFolder !== folder ||
         this.unreadOnly !== unread ||
-        this.search.trim() !== ''
+        this.search.trim() !== '' ||
+        this.listVersion !== ver
       ) {
+        return;
+      }
+      // Periksa ulang mutasi optimistik yang mungkin dimulai selama request berlangsung
+      if (this.pendingMutations > 0) {
+        this.pendingHeadRefresh = true;
         return;
       }
       this.total = page.total;

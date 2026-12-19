@@ -170,6 +170,12 @@ func TestSSRFMetadataBlockingAndGitHelpers(t *testing.T) {
 	if !isMetadataOrLinkLocalIP(net.ParseIP("169.254.169.254")) {
 		t.Fatalf("169.254.169.254 harus diblokir sebagai IP metadata")
 	}
+	if !isMetadataOrLinkLocalIP(net.ParseIP("100.64.0.1")) || !isMetadataOrLinkLocalIP(net.ParseIP("100.127.255.254")) {
+		t.Fatalf("rentang 100.64.0.0/10 harus diblokir sebagai CGNAT/metadata")
+	}
+	if isMetadataOrLinkLocalIP(net.ParseIP("100.63.255.254")) || isMetadataOrLinkLocalIP(net.ParseIP("100.128.0.1")) {
+		t.Fatalf("IP di luar rentang 100.64.0.0/10 tidak boleh diblokir")
+	}
 	if !isMetadataOrLinkLocalIP(net.ParseIP("fe80::1")) {
 		t.Fatalf("fe80::1 harus diblokir sebagai IPv6 link-local")
 	}

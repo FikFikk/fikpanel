@@ -27,7 +27,7 @@ func Autoconfig(ctx context.Context, email string) ([]Suggestion, error) {
 	}
 	at := strings.LastIndexByte(addr.Address, '@')
 	domain := strings.ToLower(addr.Address[at+1:])
-	if at < 1 || domain == "" || hasControl(domain) || strings.ContainsAny(domain, " /\\@") {
+	if at < 1 || domain == "" || len(domain) > 253 || hasControl(domain) || strings.ContainsAny(domain, " /\\@") {
 		return nil, invalidf("domain email tidak valid")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -83,7 +83,11 @@ func firstSRV(ctx context.Context, service, domain string) (string, int, bool) {
 	if err != nil || len(recs) == 0 || recs[0].Target == "." || recs[0].Port == 0 {
 		return "", 0, false
 	}
-	return strings.TrimSuffix(recs[0].Target, "."), int(recs[0].Port), true
+	target := strings.TrimSuffix(recs[0].Target, ".")
+	if target == "" || len(target) > 253 || hasControl(target) {
+		return "", 0, false
+	}
+	return target, int(recs[0].Port), true
 }
 
 func srvSuggestion(ctx context.Context, domain string) (Suggestion, bool) {

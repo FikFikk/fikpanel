@@ -169,3 +169,49 @@ func TestParseComposeRequestRejectsOver20Files(t *testing.T) {
 		t.Fatalf("lebih dari 20 lampiran harus gagal dengan ErrInvalid, dapat %v", err)
 	}
 }
+
+func TestWriteMailErrorMasksNotFoundDetail(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeMailError(rec, fmt.Errorf("%w: detail internal IMAP rahasia", mail.ErrNotFound))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("ErrNotFound harus 404, dapat %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "rahasia") || !strings.Contains(rec.Body.String(), "pesan atau folder tidak ditemukan") {
+		t.Fatalf("respons 404 tidak boleh membocorkan detail IMAP: %s", rec.Body.String())
+	}
+}
+
+func TestMailRateLimitProbeAndAutoconfig(t *testing.T) {
+	srv, cookie, cleanup := setupTestServerWithCookie(t)
+	defer cleanup()
+
+	badProbe := `{"email":"a@example.test","imap_host":"169.254.169.254","imap_port":993,"imap_security":"tls",
+		"smtp_host":"169.254.169.254","smtp_port":465,"smtp_security":"tls","username":"a","password":"x"}`
+	for i := range 10 {
+		rec := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(rec, mailRequest(http.MethodPost, "/api/mail/accounts/test", badProbe, cookie))
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("probe ke-%d tidak boleh terkena rate limit lebih awal", i+1)
+		}
+	}
+	rec := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(rec, mailRequest(http.MethodPost, "/api/mail/accounts/test", badProbe, cookie))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("probe ke-11 harus 429, dapat %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Gunakan email invalid agar tidak memicu lookup DNS eksternal selama pengujian rate limit
+	badAuto := `{"email":"bukan-email"}`
+	for i := range 20 {
+		rec := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(rec, mailRequest(http.MethodPost, "/api/mail/autoconfig", badAuto, cookie))
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("autoconfig ke-%d tidak boleh terkena rate limit lebih awal", i+1)
+		}
+	}
+	rec = httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(rec, mailRequest(http.MethodPost, "/api/mail/autoconfig", badAuto, cookie))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("autoconfig ke-21 harus 429, dapat %d %s", rec.Code, rec.Body.String())
+	}
+}

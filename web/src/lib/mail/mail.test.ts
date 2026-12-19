@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildMailSrcdoc, type MailFramePalette } from './html-frame.ts';
 import { splitLinks } from './linkify.ts';
-import { buildReplyDraft, buildForwardDraft, formatAddress, validateAttachmentFiles } from './compose.ts';
+import { buildEditDraft, buildReplyDraft, buildForwardDraft, formatAddress, validateAttachmentFiles } from './compose.ts';
 import { matchMailShortcut } from './shortcuts.ts';
 import type { MailMessage } from './types.ts';
 
@@ -21,6 +21,7 @@ const sampleMsg: MailMessage = {
   from: [{ name: 'Bob', email: 'bob@example.test' }],
   to: [{ name: 'Alice', email: 'alice@example.test' }, { name: 'Team', email: 'team@example.test' }],
   cc: [{ name: 'Carol', email: 'carol@example.test' }],
+  bcc: [{ name: 'Audit', email: 'audit@example.test' }],
   reply_to: [],
   date: 1700000000,
   size: 2048,
@@ -40,13 +41,27 @@ const sampleMsg: MailMessage = {
 };
 
 describe('html-frame', () => {
-  it('menyisipkan meta CSP ketat dan base target _blank', () => {
+  it('menyisipkan meta CSP ketat dan base target _blank saat origin kosong', () => {
     const doc = buildMailSrcdoc('<p>Halo</p>', testPalette);
     assert.match(doc, /Content-Security-Policy/);
     assert.match(doc, /default-src 'none'/);
+    assert.match(doc, /img-src data:/);
     assert.match(doc, /script-src 'none'/);
     assert.match(doc, /<base target="_blank">/);
     assert.match(doc, /<p>Halo<\/p>/);
+  });
+
+  it('menambahkan origin panel valid ke img-src proxy dan base href', () => {
+    const doc = buildMailSrcdoc('<img src="/api/mail/img?x=1">', testPalette, 'https://panel.example:8443');
+    assert.match(doc, /img-src https:\/\/panel\.example:8443\/api\/mail\/img data:/);
+    assert.match(doc, /<base href="https:\/\/panel\.example:8443\/" target="_blank">/);
+  });
+
+  it('menolak origin tidak valid dan jatuh kembali ke img-src data:', () => {
+    const doc = buildMailSrcdoc('<p>Uji</p>', testPalette, 'javascript:al' + 'ert(1)');
+    assert.match(doc, /img-src data:/);
+    assert.match(doc, /<base target="_blank">/);
+    assert.equal(doc.includes('javascript:'), false);
   });
 });
 
@@ -90,6 +105,23 @@ describe('compose helpers', () => {
     assert.equal(formatAddress({ name: 'Bob, Jr.', email: 'bob@example.test' }), '"Bob, Jr." <bob@example.test>');
     assert.equal(formatAddress({ name: 'info@vendor.test', email: 'noreply@vendor.test' }), '"info@vendor.test" <noreply@vendor.test>');
     assert.equal(formatAddress({ name: 'Tiket: 123', email: 's@example.test' }), '"Tiket: 123" <s@example.test>');
+  });
+
+  it('mempertahankan bcc dan metadata lampiran saat mengedit ulang draf', () => {
+    const d = buildEditDraft(sampleMsg, 'Drafts');
+    assert.equal(d.mode, 'draft');
+    assert.equal(d.bcc, 'Audit <audit@example.test>');
+    assert.equal(d.forward_folder, 'Drafts');
+    assert.equal(d.forward_uid, 42);
+    assert.equal(d.forward_attachments_count, 1);
+    assert.equal(d.draft_uid, 42);
+
+    const noAtt = { ...sampleMsg, bcc: [], attachments: [] };
+    const d2 = buildEditDraft(noAtt, 'Drafts');
+    assert.equal(d2.bcc, '');
+    assert.equal(d2.forward_folder, '');
+    assert.equal(d2.forward_uid, 0);
+    assert.equal(d2.forward_attachments_count, 0);
   });
 
   it('menolak lampiran melebihi 25 MB atau lebih dari 20 file', () => {

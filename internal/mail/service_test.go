@@ -356,3 +356,41 @@ func TestDeleteEmptyUIDsReturnsErrInvalid(t *testing.T) {
 		t.Fatalf("Delete dengan UID kosong harus ErrInvalid, dapat %v", err)
 	}
 }
+
+func TestMoveToMissingFolderReturnsNotFound(t *testing.T) {
+	env := newTestEnv(t)
+	env.seed(t, "INBOX", "A", "<p>a</p>")
+	ctx := testCtx(t)
+	list, err := env.svc.ListMessages(ctx, env.acct, ListQuery{})
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("gagal memuat INBOX: %+v %v", list, err)
+	}
+	if err := env.svc.Move(ctx, env.acct, "INBOX", []uint32{list.Items[0].UID}, "TidakAda"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Move ke folder tidak ada harus ErrNotFound, dapat %v", err)
+	}
+}
+
+func TestAccountStringRedactsPassword(t *testing.T) {
+	a := Account{ID: 1, Email: "a@example.test", Username: "alice", Password: "super-secret-password"}
+	if strings.Contains(a.String(), "super-secret-password") || !strings.Contains(a.String(), "[REDACTED]") {
+		t.Fatalf("Account.String() harus menyamarkan password, dapat %s", a.String())
+	}
+}
+
+func TestGetMessagePopulatesBcc(t *testing.T) {
+	env := newTestEnv(t)
+	raw := crlf("From: Alice <alice@example.test>\nTo: Bob <bob@example.test>\nBcc: Audit <audit@example.test>\nSubject: Draf Bcc\nMessage-ID: <bcc@example.test>\n\nisi draf\n")
+	env.seedRaw(t, "Drafts", raw)
+	ctx := testCtx(t)
+	list, err := env.svc.ListMessages(ctx, env.acct, ListQuery{Folder: "Drafts"})
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("gagal memuat Drafts: %+v %v", list, err)
+	}
+	msg, err := env.svc.GetMessage(ctx, env.acct, GetOptions{Folder: "Drafts", UID: list.Items[0].UID})
+	if err != nil {
+		t.Fatalf("gagal membuka draf: %v", err)
+	}
+	if len(msg.Bcc) != 1 || msg.Bcc[0].Email != "audit@example.test" {
+		t.Fatalf("Bcc draf harus terisi, dapat %+v", msg.Bcc)
+	}
+}

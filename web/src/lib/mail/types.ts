@@ -91,6 +91,7 @@ export interface MailAttachment {
 
 export interface MailMessage extends MailEnvelope {
   cc: MailAddress[];
+  bcc: MailAddress[];
   reply_to: MailAddress[];
   message_id: string;
   in_reply_to: string;

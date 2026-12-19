@@ -33,7 +33,8 @@
   const doc = $derived.by(() => {
     void appearanceState.theme_mode;
     void appearanceState.surface_style;
-    return buildMailSrcdoc(html, readPalette(lightPaper));
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    return buildMailSrcdoc(html, readPalette(lightPaper), origin);
   });
 </script>
 

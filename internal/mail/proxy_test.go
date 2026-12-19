@@ -89,3 +89,44 @@ func TestImageProxyServe(t *testing.T) {
 		t.Fatalf("404 upstream harus ErrNotFound, dapat %v", err)
 	}
 }
+
+func TestImageProxyConcurrencyLimit(t *testing.T) {
+	png, _ := base64.StdEncoding.DecodeString(tinyPNG)
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png)
+	}))
+	defer upstream.Close()
+
+	p, err := NewImageProxy(upstream.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 8)
+	for range 8 {
+		go func() {
+			done <- p.Serve(context.Background(), httptest.NewRecorder(), upstream.URL+"/ok.png")
+		}()
+	}
+	for range 8 {
+		<-entered
+	}
+	// Request ke-9 saat 8 slot penuh harus langsung ditolak dengan ErrRateLimited
+	if err := p.Serve(context.Background(), httptest.NewRecorder(), upstream.URL+"/ok.png"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("request ke-9 harus ErrRateLimited, dapat %v", err)
+	}
+	close(release)
+	for range 8 {
+		if err := <-done; err != nil {
+			t.Fatalf("request bersamaan gagal: %v", err)
+		}
+	}
+	// Setelah slot bebas, request baru harus berhasil
+	if err := p.Serve(context.Background(), httptest.NewRecorder(), upstream.URL+"/ok.png"); err != nil {
+		t.Fatalf("request setelah slot bebas gagal: %v", err)
+	}
+}

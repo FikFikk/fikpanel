@@ -137,12 +137,14 @@ func (w *Watcher) run(ctx context.Context, a Account, key string, wt *watch) {
 		if ctx.Err() != nil {
 			return
 		}
-		w.broadcast(key, wt, Event{Type: "error", Folder: "INBOX"})
 		if errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrBlockedHost) || errors.Is(err, ErrInvalid) {
+			// Kirim event fatal agar klien SSE menghentikan upaya sambung ulang
+			w.broadcast(key, wt, Event{Type: "fatal", Folder: "INBOX"})
 			log.Printf("webmail watcher akun %d berhenti: %v", a.ID, err)
 			w.dropWatch(key, wt)
 			return
 		}
+		w.broadcast(key, wt, Event{Type: "error", Folder: "INBOX"})
 		if err != nil {
 			log.Printf("webmail watcher akun %d: %v", a.ID, err)
 		}

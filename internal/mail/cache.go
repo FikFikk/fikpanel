@@ -55,6 +55,10 @@ func (c *lru[V]) Put(key string, val V, cost int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cost > c.max {
+		// Buang nilai lama bila entri baru melebihi anggaran agar data usang tidak tertinggal
+		if el, ok := c.items[key]; ok {
+			c.removeElement(el)
+		}
 		return
 	}
 	if el, ok := c.items[key]; ok {

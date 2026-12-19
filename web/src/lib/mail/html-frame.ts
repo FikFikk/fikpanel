@@ -14,22 +14,38 @@ function safeCssVal(raw: string): string {
   return raw.replace(/[<>{};"'\\]/g, '').trim() || 'inherit';
 }
 
+// Validasi origin HTTP(S) secara ketat agar skema berbahaya tidak disisipkan ke CSP/base srcdoc
+function safeOriginUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
 // Bangun dokumen HTML utuh untuk atribut srcdoc pada <iframe sandbox>
-export function buildMailSrcdoc(sanitizedHtml: string, palette: MailFramePalette): string {
+export function buildMailSrcdoc(sanitizedHtml: string, palette: MailFramePalette, origin = ''): string {
   const bg = safeCssVal(palette.bg);
   const text = safeCssVal(palette.text);
   const muted = safeCssVal(palette.muted);
   const border = safeCssVal(palette.border);
   const link = safeCssVal(palette.link);
+  const safeOrigin = safeOriginUrl(origin);
 
-  // Meta CSP lapis kedua: blokir skrip/form/frame/media, izinkan gambar hanya dari same-origin proxy & data URI
-  const csp = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; form-action 'none'; object-src 'none'";
+  // Meta CSP lapis kedua: izinkan gambar hanya dari endpoint proxy origin panel & data URI
+  const imgSrc = safeOrigin ? `${safeOrigin}/api/mail/img data:` : 'data:';
+  const baseTag = safeOrigin ? `<base href="${safeOrigin}/" target="_blank">` : '<base target="_blank">';
+  const csp = `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; font-src data:; script-src 'none'; form-action 'none'; object-src 'none'`;
 
   return [
     '<!doctype html>',
     '<html><head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
-    '<base target="_blank">',
+    baseTag,
     '<style>',
     `html,body{margin:0;padding:16px 20px;background:${bg};color:${text};font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;word-wrap:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};}`,

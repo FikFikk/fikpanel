@@ -32,7 +32,7 @@ func (s *Service) prepareOutgoing(ctx context.Context, a Account, req *SendReque
 		if _, err := selectFolder(c, folder); err != nil {
 			return err
 		}
-		return withRawBody(c, imap.UIDSetNum(imap.UID(req.Forward.UID)), func(r io.Reader) error {
+		return withRawBody(c, imap.UIDSetNum(imap.UID(req.Forward.UID)), maxMessageBytes, func(r io.Reader) error {
 			var cerr error
 			atts, cerr = collectAttachments(r, budget)
 			return cerr

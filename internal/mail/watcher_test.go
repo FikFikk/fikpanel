@@ -73,7 +73,7 @@ func TestWatcherStopsOnAuthFailure(t *testing.T) {
 	bad.Password = "salah-total"
 	ch, cancel := env.svc.Watch(bad)
 	defer cancel()
-	waitEvent(t, ch, "error", 5*time.Second)
+	waitEvent(t, ch, "fatal", 5*time.Second)
 	waitClosed(t, ch)
 	env.svc.watcher.mu.Lock()
 	n := len(env.svc.watcher.subs)
@@ -103,7 +103,7 @@ func TestWatcherStopsOnBlockedHost(t *testing.T) {
 	}
 	ch, cancel := svc.Watch(acct)
 	defer cancel()
-	waitEvent(t, ch, "error", 5*time.Second)
+	waitEvent(t, ch, "fatal", 5*time.Second)
 	waitClosed(t, ch)
 	svc.watcher.mu.Lock()
 	n := len(svc.watcher.subs)

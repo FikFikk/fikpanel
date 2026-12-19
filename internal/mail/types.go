@@ -37,9 +37,15 @@ type Account struct {
 	Email       string
 	DisplayName string
 	Username    string
-	Password    string
+	Password    string `json:"-"`
 	IMAP        Endpoint
 	SMTP        Endpoint
+}
+
+// String menyamarkan password agar tidak bocor ke log atau output debug
+func (a Account) String() string {
+	return fmt.Sprintf("Account{ID:%d Email:%q Username:%q Password:[REDACTED] IMAP:%s:%d(%s) SMTP:%s:%d(%s)}",
+		a.ID, a.Email, a.Username, a.IMAP.Host, a.IMAP.Port, a.IMAP.Security, a.SMTP.Host, a.SMTP.Port, a.SMTP.Security)
 }
 
 // poolKey unik per akun + kredensial; perubahan password/host otomatis berhenti memakai koneksi lama
@@ -108,6 +114,7 @@ type Attachment struct {
 type Message struct {
 	Envelope
 	Cc            []Address    `json:"cc"`
+	Bcc           []Address    `json:"bcc"`
 	ReplyTo       []Address    `json:"reply_to"`
 	MessageID     string       `json:"message_id"`
 	InReplyTo     string       `json:"in_reply_to"`
@@ -188,6 +195,6 @@ type SendResult struct {
 
 // Event adalah notifikasi realtime untuk klien SSE
 type Event struct {
-	Type   string `json:"type"` // ready | mailbox | error
+	Type   string `json:"type"` // ready | mailbox | error | fatal
 	Folder string `json:"folder"`
 }

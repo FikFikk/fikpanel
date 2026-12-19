@@ -23,6 +23,10 @@ func TestLRUEvictsByBudget(t *testing.T) {
 	if _, ok := c.Get("huge"); ok {
 		t.Fatal("item melebihi anggaran tidak boleh disimpan")
 	}
+	c.Put("a", "BIG", 11) // menimpa key lama dengan item melebihi anggaran → key lama ikut terhapus
+	if _, ok := c.Get("a"); ok {
+		t.Fatal("key lama harus dihapus ketika nilai baru melebihi anggaran")
+	}
 }
 
 func TestLRUTTLAndPrefix(t *testing.T) {

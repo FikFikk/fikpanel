@@ -159,8 +159,8 @@ func (s *Service) ListMessages(ctx context.Context, a Account, q ListQuery) (*Li
 	return page, nil
 }
 
-// withRawBody menjalankan fn atas stream BODY.PEEK[] satu pesan lalu menguras sisa literal
-func withRawBody(c *imapclient.Client, set imap.UIDSet, fn func(r io.Reader) error) error {
+// withRawBody menjalankan fn atas stream BODY.PEEK[] satu pesan dengan batas ukuran maksimum
+func withRawBody(c *imapclient.Client, set imap.UIDSet, maxBytes int64, fn func(r io.Reader) error) error {
 	cmd := c.Fetch(set, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Peek: true}}})
 	fm := cmd.Next()
 	if fm == nil {
@@ -177,8 +177,24 @@ func withRawBody(c *imapclient.Client, set imap.UIDSet, fn func(r io.Reader) err
 			continue
 		}
 		handled = true
-		ferr = fn(bs.Literal)
-		_, _ = io.Copy(io.Discard, bs.Literal) // kuras sisa literal agar stream IMAP tetap sinkron
+		if maxBytes > 0 && bs.Literal.Size() > maxBytes {
+			// Tutup koneksi agar server tidak mengalirkan literal raksasa ke memori/bandwidth
+			_ = c.Close()
+			return fmt.Errorf("%w: pesan melebihi batas %d MB", ErrTooLarge, maxBytes>>20)
+		}
+		if maxBytes > 0 {
+			lr := &io.LimitedReader{R: bs.Literal, N: maxBytes + 1}
+			ferr = fn(lr)
+			_, _ = io.Copy(io.Discard, lr) // kuras sisa literal hanya hingga batas aman
+			if lr.N <= 0 {
+				// Tutup koneksi agar stream yang terpotong tidak merusak sinkronisasi IMAP
+				_ = c.Close()
+				return fmt.Errorf("%w: pesan melebihi batas %d MB", ErrTooLarge, maxBytes>>20)
+			}
+		} else {
+			ferr = fn(bs.Literal)
+			_, _ = io.Copy(io.Discard, bs.Literal) // kuras sisa literal agar stream IMAP tetap sinkron
+		}
 	}
 	if err := cmd.Close(); err != nil && ferr == nil {
 		ferr = fmt.Errorf("FETCH isi pesan gagal: %w", err)
@@ -191,7 +207,7 @@ func withRawBody(c *imapclient.Client, set imap.UIDSet, fn func(r io.Reader) err
 
 func assembleMessage(m *imapclient.FetchMessageBuffer, pm *parsedMessage) *Message {
 	msg := &Message{
-		Envelope: toEnvelope(m), Cc: []Address{}, ReplyTo: []Address{}, References: pm.References,
+		Envelope: toEnvelope(m), Cc: []Address{}, Bcc: []Address{}, ReplyTo: []Address{}, References: pm.References,
 		Text: pm.Text, TextTruncated: pm.TextTruncated, Attachments: pm.Attachments,
 	}
 	msg.HasAttachment = false
@@ -203,6 +219,7 @@ func assembleMessage(m *imapclient.FetchMessageBuffer, pm *parsedMessage) *Messa
 	}
 	if env := m.Envelope; env != nil {
 		msg.Cc = fromIMAPAddrs(env.Cc)
+		msg.Bcc = fromIMAPAddrs(env.Bcc)
 		msg.ReplyTo = fromIMAPAddrs(env.ReplyTo)
 		msg.MessageID = env.MessageID
 		if len(env.InReplyTo) > 0 {
@@ -243,7 +260,7 @@ func (s *Service) GetMessage(ctx context.Context, a Account, o GetOptions) (*Mes
 		key := fmt.Sprintf("%s|m|%s|%d|%d", a.poolKey(), folder, sel.UIDValidity, o.UID)
 		var ok bool
 		if pm, ok = s.msgs.Get(key); !ok {
-			if err := withRawBody(c, set, func(r io.Reader) error {
+			if err := withRawBody(c, set, maxMessageBytes, func(r io.Reader) error {
 				var perr error
 				pm, perr = parseMessage(r)
 				return perr
@@ -347,11 +364,17 @@ func (s *Service) Move(ctx context.Context, a Account, folder string, uids []uin
 		caps := c.Caps()
 		if caps.Has(imap.CapMove) || caps.Has(imap.CapIMAP4rev2) {
 			if _, err := c.Move(set, target).Wait(); err != nil {
-				return fmt.Errorf("MOVE ke %q gagal: %w", target, err)
+				if isConnBroken(err) {
+					return err
+				}
+				return fmt.Errorf("%w: gagal memindahkan ke folder %q: %v", ErrNotFound, target, err)
 			}
 		} else {
 			if _, err := c.Copy(set, target).Wait(); err != nil {
-				return fmt.Errorf("COPY ke %q gagal: %w", target, err)
+				if isConnBroken(err) {
+					return err
+				}
+				return fmt.Errorf("%w: gagal memindahkan ke folder %q: %v", ErrNotFound, target, err)
 			}
 			if err := expungeUIDs(c, set); err != nil {
 				return err
@@ -411,7 +434,7 @@ func (s *Service) StreamAttachment(ctx context.Context, a Account, folder string
 		if _, err := selectFolder(c, folder); err != nil {
 			return err
 		}
-		return withRawBody(c, imap.UIDSetNum(imap.UID(uid)), func(r io.Reader) error {
+		return withRawBody(c, imap.UIDSetNum(imap.UID(uid)), maxMessageBytes, func(r io.Reader) error {
 			return findPart(r, idx, func(h gomail.PartHeader, body io.Reader) error {
 				name, ct := partMeta(h, idx)
 				return write(name, ct, body)

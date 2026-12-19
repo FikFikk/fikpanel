@@ -52,7 +52,7 @@
   }
 
   function openEditDraft(msg: MailMessage) {
-    composeInitial = buildEditDraft(msg);
+    composeInitial = buildEditDraft(msg, mail.activeFolder);
     composeOpen = true;
   }
 
