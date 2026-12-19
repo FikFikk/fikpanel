@@ -84,6 +84,13 @@ func (p *Pool) With(ctx context.Context, a Account, fn func(c *imapclient.Client
 
 // WithTimeout menjalankan fn dengan satu koneksi; pembatalan ctx langsung memutus operasi IMAP berjalan
 func (p *Pool) WithTimeout(ctx context.Context, a Account, timeout time.Duration, fn func(c *imapclient.Client) error) error {
+	return p.WithAbort(ctx, a, timeout, func(c *imapclient.Client, _ func()) error {
+		return fn(c)
+	})
+}
+
+// WithAbort menjalankan fn beserta callback abort untuk menutup socket mentah secara langsung (menghindari deadlock c.Close saat membaca literal)
+func (p *Pool) WithAbort(ctx context.Context, a Account, timeout time.Duration, fn func(c *imapclient.Client, abort func()) error) error {
 	key := a.poolKey()
 	sem := p.semaphore(key)
 	select {
@@ -97,15 +104,20 @@ func (p *Pool) WithTimeout(ctx context.Context, a Account, timeout time.Duration
 	if err != nil {
 		return err
 	}
+	aborted := false
+	abort := func() {
+		aborted = true
+		_ = pc.raw.Close()
+	}
 	_ = pc.raw.SetDeadline(time.Now().Add(timeout))
 	stop := context.AfterFunc(ctx, func() { _ = pc.raw.SetDeadline(time.Now()) })
-	err = fn(pc.c)
+	err = fn(pc.c, abort)
 	interrupted := !stop()
 	_ = pc.raw.SetDeadline(time.Time{})
 
-	if interrupted || !pc.alive() || (err != nil && isConnBroken(err)) {
+	if aborted || interrupted || !pc.alive() || (err != nil && isConnBroken(err)) {
 		pc.close()
-		if err != nil && isConnBroken(err) {
+		if !aborted && err != nil && isConnBroken(err) {
 			return fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		return err

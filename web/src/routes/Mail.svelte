@@ -214,6 +214,7 @@
       open={composeOpen}
       accountId={mail.activeAccount.id}
       fromEmail={mail.activeAccount.email}
+      draftsFolder={mail.draftsFolderName}
       initial={composeInitial}
       onclose={() => (composeOpen = false)}
       onsent={() => void mail.refresh()}

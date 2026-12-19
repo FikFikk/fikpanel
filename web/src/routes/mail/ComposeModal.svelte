@@ -12,12 +12,13 @@
     open: boolean;
     accountId: number;
     fromEmail: string;
+    draftsFolder: string;
     initial: ComposeDraft | null;
     onclose: () => void;
     onsent: () => void;
   }
 
-  let { open, accountId, fromEmail, initial, onclose, onsent }: Props = $props();
+  let { open, accountId, fromEmail, draftsFolder, initial, onclose, onsent }: Props = $props();
 
   let draft = $state<ComposeDraft | null>(null);
   let files = $state<File[]>([]);
@@ -98,7 +99,20 @@
     saving = true;
     try {
       const res = await mailApi.saveDraft(accountId, draft, files);
-      if (res.uid > 0) draft.draft_uid = res.uid;
+      if (res.uid > 0) {
+        const savedAtts = draft.forward_attachments_count + files.length;
+        draft.draft_uid = res.uid;
+        if (savedAtts > 0 && draftsFolder) {
+          // Arahkan referensi lampiran ke draf terbaru dan kosongkan antrean lokal agar tidak terduplikasi
+          draft.forward_folder = draftsFolder;
+          draft.forward_uid = res.uid;
+          draft.forward_attachments_count = savedAtts;
+          files = [];
+        } else if (savedAtts === 0) {
+          draft.forward_uid = 0;
+          draft.forward_folder = '';
+        }
+      }
       dirty = false;
       toast.success('Draf tersimpan');
       onsent();

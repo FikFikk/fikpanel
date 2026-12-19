@@ -28,11 +28,11 @@ func (s *Service) prepareOutgoing(ctx context.Context, a Account, req *SendReque
 		return invalidf("UID pesan yang diteruskan tidak valid")
 	}
 	var atts []OutgoingAttachment
-	err = s.pool.WithTimeout(ctx, a, 2*time.Minute, func(c *imapclient.Client) error {
+	err = s.pool.WithAbort(ctx, a, 2*time.Minute, func(c *imapclient.Client, abort func()) error {
 		if _, err := selectFolder(c, folder); err != nil {
 			return err
 		}
-		return withRawBody(c, imap.UIDSetNum(imap.UID(req.Forward.UID)), maxMessageBytes, func(r io.Reader) error {
+		return withRawBody(c, abort, imap.UIDSetNum(imap.UID(req.Forward.UID)), maxMessageBytes, func(r io.Reader) error {
 			var cerr error
 			atts, cerr = collectAttachments(r, budget)
 			return cerr

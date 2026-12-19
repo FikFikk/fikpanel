@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 func testCtx(t *testing.T) context.Context {
@@ -392,5 +393,37 @@ func TestGetMessagePopulatesBcc(t *testing.T) {
 	}
 	if len(msg.Bcc) != 1 || msg.Bcc[0].Email != "audit@example.test" {
 		t.Fatalf("Bcc draf harus terisi, dapat %+v", msg.Bcc)
+	}
+}
+
+func TestWithRawBodyRejectsOversizedWithoutDeadlock(t *testing.T) {
+	env := newTestEnv(t)
+	env.seed(t, "INBOX", "Pesan Besar", "<p>"+strings.Repeat("x", 128)+"</p>")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	list, err := env.svc.ListMessages(ctx, env.acct, ListQuery{})
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("gagal memuat INBOX: %+v %v", list, err)
+	}
+	uid := list.Items[0].UID
+
+	err = env.svc.pool.WithAbort(ctx, env.acct, 3*time.Second, func(c *imapclient.Client, abort func()) error {
+		if _, err := selectFolder(c, "INBOX"); err != nil {
+			return err
+		}
+		return withRawBody(c, abort, imap.UIDSetNum(imap.UID(uid)), 32, func(r io.Reader) error {
+			_, rerr := io.ReadAll(r)
+			return rerr
+		})
+	})
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("literal melebihi batas harus ErrTooLarge tanpa deadlock, dapat %v", err)
+	}
+
+	// Pastikan slot semaphore pool tetap bebas dan koneksi baru berjalan normal
+	after, err := env.svc.ListMessages(ctx, env.acct, ListQuery{})
+	if err != nil || len(after.Items) != 1 {
+		t.Fatalf("operasi pool berikutnya gagal setelah abort literal: %+v %v", after, err)
 	}
 }
