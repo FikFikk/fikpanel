@@ -18,6 +18,8 @@ import type {
 const LAST_ACCOUNT_KEY = 'fikpanel:mail:lastAccount';
 const MAX_CLIENT_CACHE = 40;
 
+type MailFlagPatch = Partial<Pick<MailMessage, 'seen' | 'flagged'>>;
+
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
 }
@@ -98,6 +100,9 @@ export class MailState {
   private prefetchCtl: AbortController | null = null;
   private es: EventSource | null = null;
   private destroyed = false;
+  private listVersion = 0;
+  private pendingMutations = 0;
+  private pendingHeadRefresh = false;
 
   private cacheKey(accountId: number, folder: string, uid: number, withImages: boolean): string {
     return `${accountId}|${folder}|${uid}|${withImages ? '1' : '0'}`;
@@ -134,30 +139,51 @@ export class MailState {
     }
   }
 
-  // Perbarui flag pada semua varian cache (tanpa/dengan gambar) dan kembalikan snapshot untuk rollback
+  // Perbarui flag pada semua varian cache (tanpa/dengan gambar) dan simpan nilai field sebelumnya untuk rollback
   private patchMessageCache(
     accountId: number,
     folder: string,
     uids: number[],
-    patch: Partial<Pick<MailMessage, 'seen' | 'flagged'>>,
-  ): Array<[string, MailMessage]> {
-    const snapshots: Array<[string, MailMessage]> = [];
+    patch: MailFlagPatch,
+  ): Array<[string, MailFlagPatch]> {
+    const snapshots: Array<[string, MailFlagPatch]> = [];
     for (const uid of uids) {
       for (const withImages of [false, true]) {
         const key = this.cacheKey(accountId, folder, uid, withImages);
         const existing = this.msgCache.get(key);
         if (!existing) continue;
-        snapshots.push([key, existing]);
+        const prevPatch: MailFlagPatch = {};
+        if (patch.seen !== undefined) prevPatch.seen = existing.seen;
+        if (patch.flagged !== undefined) prevPatch.flagged = existing.flagged;
+        snapshots.push([key, prevPatch]);
         this.msgCache.set(key, { ...existing, ...patch });
       }
     }
     return snapshots;
   }
 
-  private restoreCacheEntries(entries: Array<[string, MailMessage]>) {
-    // Hanya pulihkan entri yang masih ada agar cache yang sudah dihapus/dibersihkan tidak hidup kembali
-    for (const [key, prev] of entries) {
-      if (this.msgCache.has(key)) this.msgCache.set(key, prev);
+  private restoreCacheEntries(entries: Array<[string, MailFlagPatch]>) {
+    // Gabungkan kembali hanya field yang diubah agar mutasi konkuren pada field lain tidak tertimpa
+    for (const [key, prevPatch] of entries) {
+      const current = this.msgCache.get(key);
+      if (!current) continue;
+      this.msgCache.set(key, { ...current, ...prevPatch });
+    }
+  }
+
+  private endMutation() {
+    this.pendingMutations = Math.max(0, this.pendingMutations - 1);
+    if (this.pendingMutations === 0 && this.pendingHeadRefresh) {
+      this.pendingHeadRefresh = false;
+      if (
+        !this.destroyed &&
+        this.activeFolder.toUpperCase() === 'INBOX' &&
+        !this.search.trim() &&
+        !this.loadingList &&
+        !this.loadingMore
+      ) {
+        void this.refreshHead();
+      }
     }
   }
 
@@ -205,6 +231,7 @@ export class MailState {
   // Bersihkan seluruh koneksi, request aktif, cache, dan timer saat meninggalkan halaman
   destroy() {
     this.destroyed = true;
+    this.pendingHeadRefresh = false;
     this.abortPendingRequests();
     this.disconnectEvents();
     this.msgCache.clear();
@@ -249,6 +276,8 @@ export class MailState {
     if (!force && this.activeAccountId === accountId && this.folders.length > 0) return;
 
     const prevId = this.activeAccountId;
+    this.listVersion++;
+    this.pendingHeadRefresh = false;
     this.abortPendingRequests();
     this.disconnectEvents();
     if (prevId !== null && prevId !== accountId) {
@@ -328,6 +357,8 @@ export class MailState {
 
   async selectFolder(folder: string) {
     if (folder === this.activeFolder && !this.listError) return;
+    this.listVersion++;
+    this.pendingHeadRefresh = false;
     this.headCtl?.abort();
     this.headCtl = null;
     this.openCtl?.abort();
@@ -349,9 +380,12 @@ export class MailState {
   }
 
   async applyFilter(opts: { search?: string; deep?: boolean; unreadOnly?: boolean }) {
+    this.listVersion++;
     if (opts.search !== undefined) this.search = opts.search;
     if (opts.deep !== undefined) this.deepSearch = opts.deep;
     if (opts.unreadOnly !== undefined) this.unreadOnly = opts.unreadOnly;
+    if (this.search.trim()) this.pendingHeadRefresh = false;
+    this.nextCursor = 0;
     this.selectedUids = [];
     await this.loadMessages(true);
   }
@@ -369,6 +403,7 @@ export class MailState {
     const folder = this.activeFolder;
 
     if (reset) {
+      this.listVersion++;
       this.loadingList = true;
       this.loadingMore = false;
       this.listError = '';
@@ -437,15 +472,19 @@ export class MailState {
     this.remoteImagesLoaded = wantImages;
     this.messageError = '';
 
-    // Tampilkan instan dari cache bila ada
+    // Tampilkan instan dari cache bila ada setelah diselaraskan dengan flag baris daftar terbaru
     const key = this.cacheKey(id, folder, uid, wantImages);
     const cached = this.msgCache.get(key);
     if (cached) {
-      this.putCache(key, cached);
-      this.activeMessage = wantSeen && !cached.seen ? { ...cached, seen: true } : cached;
+      const row = this.items.find((x) => x.uid === uid);
+      const reconciled: MailMessage = row
+        ? { ...cached, seen: row.seen, flagged: row.flagged }
+        : cached;
+      this.putCache(key, reconciled);
       this.loadingMessage = false;
-      if (wantSeen && !cached.seen) {
+      if (wantSeen && !reconciled.seen) {
         const prevCache = this.patchMessageCache(id, folder, [uid], { seen: true });
+        this.activeMessage = { ...reconciled, seen: true };
         this.markLocalSeen([uid], true);
         void mailApi.setFlags(id, folder, [uid], ['seen'], []).catch(() => {
           this.restoreCacheEntries(prevCache);
@@ -453,6 +492,8 @@ export class MailState {
             this.markLocalSeen([uid], false);
           }
         });
+      } else {
+        this.activeMessage = reconciled;
       }
       this.schedulePrefetch(uid);
       return;
@@ -629,6 +670,7 @@ export class MailState {
 
     const prevCache = this.patchMessageCache(id, folder, uniqueUids, { seen });
     this.markLocalSeen(uniqueUids, seen);
+    this.pendingMutations++;
     try {
       await mailApi.setFlags(id, folder, uniqueUids, seen ? ['seen'] : [], seen ? [] : ['seen']);
     } catch (err) {
@@ -637,6 +679,8 @@ export class MailState {
         this.revertLocalSeen(prevSeenByUid, folder);
       }
       if (!this.destroyed) toast.error(errMsg(err, 'Gagal memperbarui status baca'));
+    } finally {
+      this.endMutation();
     }
   }
 
@@ -653,6 +697,7 @@ export class MailState {
 
     this.items = this.items.map((it) => (it.uid === uid ? { ...it, flagged: next } : it));
     if (this.activeMessage?.uid === uid) this.activeMessage = { ...this.activeMessage, flagged: next };
+    this.pendingMutations++;
     try {
       await mailApi.setFlags(id, folder, [uid], next ? ['flagged'] : [], next ? [] : ['flagged']);
     } catch (err) {
@@ -664,11 +709,14 @@ export class MailState {
         }
       }
       if (!this.destroyed) toast.error(errMsg(err, 'Gagal memperbarui tanda bintang'));
+    } finally {
+      this.endMutation();
     }
   }
 
   // Hapus daftar UID secara optimistik dari UI dan kembalikan snapshot untuk rollback yang aman terhadap aksi konkuren
   private removeUidsOptimistic(uids: number[]): {
+    listVersion: number;
     removed: Array<{ idx: number; item: MailEnvelope }>;
     totalDelta: number;
     prevSelected: number[];
@@ -701,16 +749,19 @@ export class MailState {
     this.items = this.items.filter((x) => !set.has(x.uid));
     this.total = this.total - totalDelta;
     this.selectedUids = this.selectedUids.filter((u) => !set.has(u));
-    return { removed, totalDelta, prevSelected, closedUid, closedMsg };
+    return { listVersion: this.listVersion, removed, totalDelta, prevSelected, closedUid, closedMsg };
   }
 
   private restoreRemovedUids(snapshot: {
+    listVersion: number;
     removed: Array<{ idx: number; item: MailEnvelope }>;
     totalDelta: number;
     prevSelected: number[];
     closedUid: number | null;
     closedMsg: MailMessage | null;
   }) {
+    // Jangan pulihkan daftar/total/seleksi bila daftar sudah dimuat ulang atau filter telah berubah
+    if (this.listVersion !== snapshot.listVersion) return;
     const existing = new Set(this.items.map((x) => x.uid));
     const merged = [...this.items];
     for (const entry of snapshot.removed) {
@@ -736,9 +787,10 @@ export class MailState {
     const id = this.activeAccountId;
     const uniqueUids = [...new Set(uids)];
     const folder = this.activeFolder;
-    if (!id || uniqueUids.length === 0 || targetFolder === folder) return;
+    if (!id || uniqueUids.length === 0 || !targetFolder || targetFolder === folder) return;
 
     const snapshot = this.removeUidsOptimistic(uniqueUids);
+    this.pendingMutations++;
     try {
       await mailApi.moveMessages(id, folder, uniqueUids, targetFolder);
       this.deleteMessageCache(id, folder, uniqueUids);
@@ -751,6 +803,8 @@ export class MailState {
         this.restoreRemovedUids(snapshot);
       }
       if (!this.destroyed) toast.error(errMsg(err, 'Gagal memindahkan pesan'));
+    } finally {
+      this.endMutation();
     }
   }
 
@@ -762,6 +816,7 @@ export class MailState {
     if (!id || uniqueUids.length === 0) return;
 
     const snapshot = this.removeUidsOptimistic(uniqueUids);
+    this.pendingMutations++;
     try {
       await mailApi.deleteMessages(id, folder, uniqueUids, permanent);
       this.deleteMessageCache(id, folder, uniqueUids);
@@ -776,6 +831,8 @@ export class MailState {
         this.restoreRemovedUids(snapshot);
       }
       if (!this.destroyed) toast.error(errMsg(err, 'Gagal menghapus pesan'));
+    } finally {
+      this.endMutation();
     }
   }
 
@@ -824,6 +881,11 @@ export class MailState {
   private async refreshHead() {
     const id = this.activeAccountId;
     if (!id || this.destroyed) return;
+    // Tunda penyegaran kepala daftar selama mutasi optimistik masih berjalan
+    if (this.pendingMutations > 0) {
+      this.pendingHeadRefresh = true;
+      return;
+    }
     const folder = this.activeFolder;
     const unread = this.unreadOnly;
 
