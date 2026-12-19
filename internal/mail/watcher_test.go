@@ -46,8 +46,30 @@ func TestWatcherEmitsOnNewMail(t *testing.T) {
 	ch, cancel := env.svc.Watch(env.acct)
 	defer cancel()
 	waitEvent(t, ch, "ready", 5*time.Second)
-	env.seed(t, "INBOX", "Baru masuk", "<p>x</p>")
-	waitEvent(t, ch, "mailbox", 5*time.Second)
+	// imapserver mengirim "+ idling" sesaat sebelum goroutine c.session.Idle mendaftarkan tracker;
+	// kirim ulang seed bila percobaan pertama jatuh di jendela penjadwalan runner CI lambat.
+	for attempt := 0; attempt < 3; attempt++ {
+		time.Sleep(80 * time.Millisecond)
+		env.seed(t, "INBOX", "Baru masuk", "<p>x</p>")
+		timer := time.NewTimer(2 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					timer.Stop()
+					t.Fatal("channel tertutup sebelum event mailbox")
+				}
+				if ev.Type == "mailbox" {
+					timer.Stop()
+					return
+				}
+			case <-timer.C:
+				goto nextAttempt
+			}
+		}
+	nextAttempt:
+	}
+	t.Fatal("timeout menunggu event mailbox setelah 3 percobaan")
 }
 
 func TestWatcherSharesConnectionAndForgetClosesStreams(t *testing.T) {

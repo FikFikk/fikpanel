@@ -43,7 +43,7 @@ func tlsConfig(host string) *tls.Config {
 	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	// Dovecot/Postfix lokal umumnya memakai sertifikat self-signed (snakeoil); trafik loopback tidak melewati jaringan
 	if IsLoopbackHost(host) {
-		cfg.InsecureSkipVerify = true
+		cfg.InsecureSkipVerify = true // #nosec G402 -- hanya untuk loopback lokal; host jaringan tetap verifikasi penuh
 	}
 	return cfg
 }
