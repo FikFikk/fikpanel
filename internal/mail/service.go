@@ -125,18 +125,27 @@ func (s *Service) dialIMAP(ctx context.Context, a Account, opts *imapclient.Opti
 	if err != nil {
 		return nil, err
 	}
-	_ = raw.SetDeadline(time.Now().Add(15 * time.Second))
-	opts.WordDecoder = &mime.WordDecoder{CharsetReader: charset.Reader}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = raw.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = raw.SetDeadline(time.Now()) })
+	defer stop()
+
+	var cfg imapclient.Options
+	if opts != nil {
+		cfg = *opts
+	}
+	cfg.WordDecoder = &mime.WordDecoder{CharsetReader: charset.Reader}
 
 	var c *imapclient.Client
 	if a.IMAP.Security == SecurityStartTLS {
-		opts.TLSConfig = tlsConfig(a.IMAP.Host)
-		if c, err = imapclient.NewStartTLS(raw, opts); err != nil {
+		cfg.TLSConfig = tlsConfig(a.IMAP.Host)
+		if c, err = imapclient.NewStartTLS(raw, &cfg); err != nil {
 			_ = raw.Close()
 			return nil, fmt.Errorf("%w: STARTTLS IMAP gagal: %v", ErrUnavailable, err)
 		}
 	} else {
-		c = imapclient.New(raw, opts)
+		c = imapclient.New(raw, &cfg)
 		if err := c.WaitGreeting(); err != nil {
 			_ = c.Close()
 			return nil, fmt.Errorf("%w: greeting IMAP gagal: %v", ErrUnavailable, err)
@@ -148,6 +157,11 @@ func (s *Service) dialIMAP(ctx context.Context, a Account, opts *imapclient.Opti
 			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
+	}
+	// Pastikan pembatalan ctx tidak memicu SetDeadline(now) pada koneksi yang sudah dikembalikan
+	if !stop() {
+		_ = c.Close()
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, ctx.Err())
 	}
 	_ = raw.SetDeadline(time.Time{})
 	return &pooledConn{c: c, raw: raw, key: a.poolKey(), lastUse: time.Now()}, nil
@@ -162,6 +176,11 @@ func (s *Service) Test(ctx context.Context, a Account) error {
 	if err != nil {
 		return fmt.Errorf("IMAP: %w", err)
 	}
+	logoutDeadline := time.Now().Add(5 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(logoutDeadline) {
+		logoutDeadline = d
+	}
+	_ = pc.raw.SetDeadline(logoutDeadline)
 	_ = pc.c.Logout().Wait()
 	pc.close()
 

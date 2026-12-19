@@ -30,23 +30,37 @@ func hasAttr(attrs []imap.MailboxAttr, want imap.MailboxAttr) bool {
 	return false
 }
 
+// Urutan pencocokan SPECIAL-USE dibuat deterministik agar tidak bergantung urutan iterasi map
+var specialUseRoles = []struct {
+	attr imap.MailboxAttr
+	role FolderRole
+}{
+	{imap.MailboxAttrSent, RoleSent},
+	{imap.MailboxAttrDrafts, RoleDrafts},
+	{imap.MailboxAttrTrash, RoleTrash},
+	{imap.MailboxAttrJunk, RoleJunk},
+	{imap.MailboxAttrArchive, RoleArchive},
+}
+
 func roleOf(l *imap.ListData) FolderRole {
 	if strings.EqualFold(l.Mailbox, "INBOX") {
 		return RoleInbox
 	}
-	special := map[imap.MailboxAttr]FolderRole{
-		imap.MailboxAttrSent: RoleSent, imap.MailboxAttrDrafts: RoleDrafts, imap.MailboxAttrTrash: RoleTrash,
-		imap.MailboxAttrJunk: RoleJunk, imap.MailboxAttrArchive: RoleArchive,
-	}
-	for attr, role := range special {
-		if hasAttr(l.Attrs, attr) {
-			return role
+	for _, sr := range specialUseRoles {
+		if hasAttr(l.Attrs, sr.attr) {
+			return sr.role
 		}
 	}
 	name := strings.ToLower(l.Mailbox)
 	if l.Delim != 0 {
-		if i := strings.LastIndexByte(name, byte(l.Delim)); i >= 0 {
-			name = name[i+1:]
+		if idx := strings.IndexRune(name, l.Delim); idx >= 0 {
+			// Fallback nama hanya berlaku untuk folder tingkat atas atau anak langsung INBOX
+			parent := name[:idx]
+			child := name[idx+1:]
+			if parent != "inbox" || strings.ContainsRune(child, l.Delim) {
+				return RoleNone
+			}
+			name = child
 		}
 	}
 	return roleByName[name]

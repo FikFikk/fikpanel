@@ -369,6 +369,10 @@ func (s *Service) Delete(ctx context.Context, a Account, folder string, uids []u
 	if err != nil {
 		return err
 	}
+	set, err := uidSetOf(uids)
+	if err != nil {
+		return err
+	}
 	if !permanent {
 		trash, err := s.roleFolder(ctx, a, RoleTrash)
 		if err != nil {
@@ -380,10 +384,6 @@ func (s *Service) Delete(ctx context.Context, a Account, folder string, uids []u
 		if trash != folder {
 			return s.Move(ctx, a, folder, uids, trash)
 		}
-	}
-	set, err := uidSetOf(uids)
-	if err != nil {
-		return err
 	}
 	return s.pool.With(ctx, a, func(c *imapclient.Client) error {
 		if _, err := selectFolder(c, folder); err != nil {

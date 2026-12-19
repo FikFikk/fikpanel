@@ -3,6 +3,7 @@ package mail
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -223,5 +224,135 @@ func TestStreamAttachmentAndForward(t *testing.T) {
 	data := <-env.smtpGot
 	if !bytes.Contains(data, []byte("hello.txt")) {
 		t.Fatal("lampiran asli harus ikut diteruskan")
+	}
+}
+
+func TestSubfolderDoesNotHijackTrashRole(t *testing.T) {
+	env := newTestEnv(t)
+	if err := env.user.Create("A/Trash", nil); err != nil {
+		t.Fatalf("gagal membuat subfolder A/Trash: %v", err)
+	}
+	env.seed(t, "INBOX", "Hapus saya", "<p>uji</p>")
+	ctx := testCtx(t)
+
+	fs, err := env.svc.Folders(ctx, env.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := folderByName(t, fs, "A/Trash"); f.Role != RoleNone {
+		t.Fatalf("subfolder A/Trash tidak boleh mengambil role Trash, dapat %q", f.Role)
+	}
+	if f := folderByName(t, fs, "Trash"); f.Role != RoleTrash {
+		t.Fatalf("folder Trash tingkat atas harus RoleTrash, dapat %q", f.Role)
+	}
+	list, err := env.svc.ListMessages(ctx, env.acct, ListQuery{})
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("gagal memuat INBOX: %+v %v", list, err)
+	}
+	if err := env.svc.Delete(ctx, env.acct, "INBOX", []uint32{list.Items[0].UID}, false); err != nil {
+		t.Fatal(err)
+	}
+	env.svc.Forget(env.acct.ID)
+	fs, err = env.svc.Folders(ctx, env.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if folderByName(t, fs, "Trash").Total != 1 || folderByName(t, fs, "A/Trash").Total != 0 {
+		t.Fatalf("Delete harus memindahkan ke Trash tingkat atas, bukan A/Trash: %+v", fs)
+	}
+
+	// Pastikan fallback anak langsung INBOX dan atribut SPECIAL-USE tetap dihormati
+	if got := roleOf(&imap.ListData{Mailbox: "INBOX.Trash", Delim: '.'}); got != RoleTrash {
+		t.Fatalf("INBOX.Trash harus RoleTrash, dapat %q", got)
+	}
+	if got := roleOf(&imap.ListData{Mailbox: "INBOX/Sub/Trash", Delim: '/'}); got != RoleNone {
+		t.Fatalf("INBOX/Sub/Trash harus RoleNone, dapat %q", got)
+	}
+	if got := roleOf(&imap.ListData{Mailbox: "A/Trash", Delim: '/', Attrs: []imap.MailboxAttr{imap.MailboxAttrTrash}}); got != RoleTrash {
+		t.Fatalf("atribut SPECIAL-USE harus tetap mengembalikan RoleTrash, dapat %q", got)
+	}
+}
+
+func TestServiceTestSuccessAndWrongPassword(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := testCtx(t)
+	if err := env.svc.Test(ctx, env.acct); err != nil {
+		t.Fatalf("Test() akun valid harus berhasil: %v", err)
+	}
+	wrong := env.acct
+	wrong.Password = "salah"
+	if err := env.svc.Test(ctx, wrong); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("Test() password salah harus ErrAuthFailed, dapat %v", err)
+	}
+}
+
+func TestForgetDropsIdleAndInvalidatesInFlight(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := testCtx(t)
+	key := env.acct.poolKey()
+
+	if _, err := env.svc.Folders(ctx, env.acct); err != nil {
+		t.Fatal(err)
+	}
+	pool := env.svc.pool
+	pool.mu.Lock()
+	if len(pool.idle[key]) != 1 {
+		pool.mu.Unlock()
+		t.Fatalf("harus ada 1 koneksi idle setelah Folders, dapat %d", len(pool.idle[key]))
+	}
+	idlePC := pool.idle[key][0]
+	semBefore := pool.sems[key]
+	epochBefore := pool.epoch
+	pool.mu.Unlock()
+
+	env.svc.Forget(env.acct.ID)
+
+	pool.mu.Lock()
+	idleAfter := len(pool.idle[key])
+	semAfter := pool.sems[key]
+	epochAfter := pool.epoch
+	pool.mu.Unlock()
+
+	if idleAfter != 0 || idlePC.alive() {
+		t.Fatalf("Forget harus menutup dan menghapus koneksi idle: idle=%d alive=%v", idleAfter, idlePC.alive())
+	}
+	if semAfter != semBefore {
+		t.Fatal("Drop tidak boleh menghapus semaphore yang masih dapat dipakai operasi in-flight")
+	}
+	if epochAfter <= epochBefore {
+		t.Fatalf("Drop harus menaikkan epoch: before=%d after=%d", epochBefore, epochAfter)
+	}
+
+	// Koneksi in-flight yang sudah di-take sebelum Forget tidak boleh kembali ke idle pool
+	inflight, err := pool.take(ctx, env.acct, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.svc.Forget(env.acct.ID)
+	pool.put(inflight)
+
+	pool.mu.Lock()
+	requeued := len(pool.idle[key])
+	pool.mu.Unlock()
+	if requeued != 0 || inflight.alive() {
+		t.Fatalf("koneksi in-flight lama harus ditutup dan tidak di-pool ulang: idle=%d alive=%v", requeued, inflight.alive())
+	}
+
+	if _, err := env.svc.Folders(ctx, env.acct); err != nil {
+		t.Fatalf("Folders setelah Forget harus membuat koneksi baru dan berhasil: %v", err)
+	}
+}
+
+func TestDeleteEmptyUIDsReturnsErrInvalid(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := testCtx(t)
+	// Gunakan port tertutup agar test membuktikan validasi terjadi sebelum roundtrip IMAP
+	unreachable := env.acct
+	unreachable.IMAP.Port = 1
+	if err := env.svc.Delete(ctx, unreachable, "INBOX", nil, false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Delete dengan UID nil harus ErrInvalid, dapat %v", err)
+	}
+	if err := env.svc.Delete(ctx, unreachable, "INBOX", []uint32{}, false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Delete dengan UID kosong harus ErrInvalid, dapat %v", err)
 	}
 }

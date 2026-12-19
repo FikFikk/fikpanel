@@ -18,6 +18,7 @@ type pooledConn struct {
 	c       *imapclient.Client
 	raw     net.Conn
 	key     string
+	epoch   uint64
 	lastUse time.Time
 }
 
@@ -44,6 +45,7 @@ type Pool struct {
 	mu     sync.Mutex
 	idle   map[string][]*pooledConn
 	sems   map[string]chan struct{}
+	epoch  uint64
 	closed bool
 }
 
@@ -122,11 +124,20 @@ func (p *Pool) take(ctx context.Context, a Account, key string) (*pooledConn, er
 		}
 		list := p.idle[key]
 		if len(list) == 0 {
+			epoch := p.epoch
 			p.mu.Unlock()
-			break
+			pc, err := p.dial(ctx, a)
+			if err != nil {
+				return nil, err
+			}
+			pc.epoch = epoch
+			return pc, nil
 		}
-		pc := list[len(list)-1]
-		p.idle[key] = list[:len(list)-1]
+		idx := len(list) - 1
+		pc := list[idx]
+		list[idx] = nil
+		p.idle[key] = list[:idx]
+		pc.epoch = p.epoch
 		p.mu.Unlock()
 
 		if !pc.alive() {
@@ -144,32 +155,36 @@ func (p *Pool) take(ctx context.Context, a Account, key string) (*pooledConn, er
 		}
 		return pc, nil
 	}
-	return p.dial(ctx, a)
 }
 
 func (p *Pool) put(pc *pooledConn) {
 	pc.lastUse = time.Now()
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || len(p.idle[pc.key]) >= p.maxPer {
-		pc.close()
-		return
+	drop := p.closed || pc.epoch != p.epoch || len(p.idle[pc.key]) >= p.maxPer
+	if !drop {
+		p.idle[pc.key] = append(p.idle[pc.key], pc)
 	}
-	p.idle[pc.key] = append(p.idle[pc.key], pc)
+	p.mu.Unlock()
+	if drop {
+		pc.close()
+	}
 }
 
-// reap menutup koneksi yang menganggur melebihi idleTTL
+// reap menutup koneksi yang menganggur melebihi idleTTL di luar lock pool
 func (p *Pool) reap(now time.Time) {
+	var toClose []*pooledConn
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for key, list := range p.idle {
 		kept := list[:0]
 		for _, pc := range list {
 			if now.Sub(pc.lastUse) > p.idleTTL || !pc.alive() {
-				pc.close()
+				toClose = append(toClose, pc)
 				continue
 			}
 			kept = append(kept, pc)
+		}
+		for i := len(kept); i < len(list); i++ {
+			list[i] = nil
 		}
 		if len(kept) == 0 {
 			delete(p.idle, key)
@@ -177,24 +192,26 @@ func (p *Pool) reap(now time.Time) {
 			p.idle[key] = kept
 		}
 	}
+	p.mu.Unlock()
+	for _, pc := range toClose {
+		pc.close()
+	}
 }
 
-// Drop menutup seluruh koneksi idle berawalan prefix (akun diubah/dihapus)
+// Drop menutup seluruh koneksi idle berawalan prefix di luar lock dan menginvalidasi koneksi in-flight
 func (p *Pool) Drop(prefix string) {
+	var toClose []*pooledConn
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.epoch++
 	for key, list := range p.idle {
 		if strings.HasPrefix(key, prefix) {
-			for _, pc := range list {
-				pc.close()
-			}
+			toClose = append(toClose, list...)
 			delete(p.idle, key)
 		}
 	}
-	for key := range p.sems {
-		if strings.HasPrefix(key, prefix) {
-			delete(p.sems, key)
-		}
+	p.mu.Unlock()
+	for _, pc := range toClose {
+		pc.close()
 	}
 }
 
