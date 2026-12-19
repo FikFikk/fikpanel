@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,7 +38,7 @@ type ImageProxy struct {
 // NewImageProxy membuat proxy dengan kunci acak per proses (tautan lama otomatis mati saat restart)
 func NewImageProxy(client *http.Client) (*ImageProxy, error) {
 	if client == nil {
-		client = http.DefaultClient
+		return nil, errors.New("klien HTTP anti-SSRF untuk proxy gambar wajib diisi")
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {

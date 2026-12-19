@@ -14,6 +14,12 @@ import (
 
 const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
+func TestImageProxyNilClient(t *testing.T) {
+	if _, err := NewImageProxy(nil); err == nil {
+		t.Fatal("NewImageProxy(nil) harus gagal tertutup (fail closed)")
+	}
+}
+
 func TestImageProxySignVerify(t *testing.T) {
 	p, err := NewImageProxy(http.DefaultClient)
 	if err != nil {
@@ -66,7 +72,11 @@ func TestImageProxyServe(t *testing.T) {
 	if err := p.Serve(ctx, rec, upstream.URL+"/ok.png"); err != nil {
 		t.Fatalf("gambar valid gagal: %v", err)
 	}
-	if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/png" || rec.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" {
+	if rec.Code != 200 ||
+		rec.Header().Get("Content-Type") != "image/png" ||
+		rec.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" ||
+		rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rec.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
 		t.Fatalf("header respons salah: %d %v", rec.Code, rec.Header())
 	}
 	if err := p.Serve(ctx, httptest.NewRecorder(), upstream.URL+"/x.svg"); !errors.Is(err, ErrInvalid) {
