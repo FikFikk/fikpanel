@@ -41,6 +41,9 @@ type Manager struct {
 	aptMu sync.Mutex // Mengantrekan semua operasi tulis APT agar bebas bentrok dpkg/lock-frontend
 	tasks map[string]*InstallTask
 
+	// cmdRunner opsional untuk mengganti eksekusi perintah OS nyata saat unit test
+	cmdRunner func(ctx context.Context, task *InstallTask, name string, args ...string) error
+
 	cacheMu        sync.RWMutex
 	cachedCatalog  []AppPackage
 	catalogAt      time.Time
@@ -584,6 +587,14 @@ func (m *Manager) runStreamingCommand(ctx context.Context, task *InstallTask, na
 	return waitErr
 }
 
+// execStreaming memanggil cmdRunner uji bila disetel, atau runStreamingCommand OS nyata di produksi
+func (m *Manager) execStreaming(ctx context.Context, task *InstallTask, name string, args ...string) error {
+	if m.cmdRunner != nil {
+		return m.cmdRunner(ctx, task, name, args...)
+	}
+	return m.runStreamingCommand(ctx, task, name, args...)
+}
+
 // startQueuedAptTask mendaftarkan task baru dan mengeksekusi worker di belakang antrean mutex APT
 func (m *Manager) startQueuedAptTask(taskID, action, title string, timeout time.Duration, fn func(ctx context.Context, task *InstallTask) error) error {
 	m.mu.Lock()
@@ -644,7 +655,7 @@ func (m *Manager) ensureAptIndexFresh(ctx context.Context, task *InstallTask) {
 		}
 	}
 	m.appendTaskLog(task, "$ apt-get update -qq\n")
-	if err := m.runStreamingCommand(ctx, task, "apt-get", "update", "-qq"); err == nil {
+	if err := m.execStreaming(ctx, task, "apt-get", "update", "-qq"); err == nil {
 		m.cacheMu.Lock()
 		m.lastAptUpdate = time.Now()
 		m.cacheMu.Unlock()
@@ -658,7 +669,7 @@ func (m *Manager) Install(appID string) error {
 		return err
 	}
 	return m.startQueuedAptTask(appID, "install", "Instalasi "+displayName, 15*time.Minute, func(ctx context.Context, task *InstallTask) error {
-		if runtime.GOOS != "linux" {
+		if runtime.GOOS != "linux" && m.cmdRunner == nil {
 			m.appendTaskLog(task, fmt.Sprintf("$ apt-get install -y --no-install-recommends %s\n", strings.Join(pkgs, " ")))
 			time.Sleep(1200 * time.Millisecond)
 			m.appendTaskLog(task, "[Simulasi] Paket berhasil dipasang di lingkungan pengembangan non-Linux.\n")
@@ -667,7 +678,7 @@ func (m *Manager) Install(appID string) error {
 		m.ensureAptIndexFresh(ctx, task)
 		args := append([]string{"install", "-y", "--no-install-recommends"}, pkgs...)
 		m.appendTaskLog(task, "$ apt-get "+strings.Join(args, " ")+"\n")
-		return m.runStreamingCommand(ctx, task, "apt-get", args...)
+		return m.execStreaming(ctx, task, "apt-get", args...)
 	})
 }
 
@@ -679,7 +690,7 @@ func (m *Manager) Upgrade(appID string) error {
 	}
 	taskID := "upgrade:" + appID
 	return m.startQueuedAptTask(taskID, "upgrade", "Upgrade "+displayName, 15*time.Minute, func(ctx context.Context, task *InstallTask) error {
-		if runtime.GOOS != "linux" {
+		if runtime.GOOS != "linux" && m.cmdRunner == nil {
 			m.appendTaskLog(task, fmt.Sprintf("$ apt-get install -y --only-upgrade %s\n", strings.Join(pkgs, " ")))
 			time.Sleep(1200 * time.Millisecond)
 			m.appendTaskLog(task, "[Simulasi] Paket berhasil diperbarui ke versi kandidat terbaru.\n")
@@ -688,7 +699,7 @@ func (m *Manager) Upgrade(appID string) error {
 		m.ensureAptIndexFresh(ctx, task)
 		args := append([]string{"install", "-y", "--only-upgrade", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"}, pkgs...)
 		m.appendTaskLog(task, "$ apt-get "+strings.Join(args, " ")+"\n")
-		return m.runStreamingCommand(ctx, task, "apt-get", args...)
+		return m.execStreaming(ctx, task, "apt-get", args...)
 	})
 }
 
@@ -699,7 +710,7 @@ func (m *Manager) Uninstall(appID string) error {
 		return err
 	}
 	return m.startQueuedAptTask(appID, "uninstall", "Pencopotan "+displayName, 10*time.Minute, func(ctx context.Context, task *InstallTask) error {
-		if runtime.GOOS != "linux" {
+		if runtime.GOOS != "linux" && m.cmdRunner == nil {
 			m.appendTaskLog(task, fmt.Sprintf("$ apt-get remove -y %s\n", strings.Join(pkgs, " ")))
 			time.Sleep(1200 * time.Millisecond)
 			m.appendTaskLog(task, "[Simulasi] Paket berhasil dicopot di lingkungan non-Linux.\n")
@@ -707,21 +718,21 @@ func (m *Manager) Uninstall(appID string) error {
 		}
 		args := append([]string{"remove", "-y"}, pkgs...)
 		m.appendTaskLog(task, "$ apt-get "+strings.Join(args, " ")+"\n")
-		return m.runStreamingCommand(ctx, task, "apt-get", args...)
+		return m.execStreaming(ctx, task, "apt-get", args...)
 	})
 }
 
 // AptUpdate menyinkronkan indeks repositori APT Linux secara nyata (`apt-get update`)
 func (m *Manager) AptUpdate() error {
 	return m.startQueuedAptTask("sys:apt-update", "apt-update", "Sinkronisasi Repositori APT", 5*time.Minute, func(ctx context.Context, task *InstallTask) error {
-		if runtime.GOOS != "linux" {
+		if runtime.GOOS != "linux" && m.cmdRunner == nil {
 			m.appendTaskLog(task, "$ apt-get update\n")
 			time.Sleep(1000 * time.Millisecond)
 			m.appendTaskLog(task, "[Simulasi] Indeks repositori APT berhasil diperbarui.\n")
 			return nil
 		}
 		m.appendTaskLog(task, "$ apt-get update\n")
-		err := m.runStreamingCommand(ctx, task, "apt-get", "update")
+		err := m.execStreaming(ctx, task, "apt-get", "update")
 		if err == nil {
 			m.cacheMu.Lock()
 			m.lastAptUpdate = time.Now()

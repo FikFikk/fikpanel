@@ -120,7 +120,13 @@ func TestManagerCatalogBundlesTasksAndSecurity(t *testing.T) {
 		t.Fatalf("ekspektasi minimal 5 stack bundle, dapat %d", len(bundles))
 	}
 
-	// Cek AptUpdate & daftar task
+	// Cek AptUpdate & daftar task secara deterministik tanpa bergantung pada lock/jaringan apt-get host CI
+	ranCh := make(chan string, 1)
+	mgr.cmdRunner = func(_ context.Context, task *InstallTask, name string, args ...string) error {
+		ranCh <- strings.TrimSpace(name + " " + strings.Join(args, " "))
+		mgr.appendTaskLog(task, "Reading package lists...\n")
+		return nil
+	}
 	if err := mgr.AptUpdate(); err != nil {
 		t.Fatalf("AptUpdate gagal: %v", err)
 	}
@@ -128,19 +134,19 @@ func TestManagerCatalogBundlesTasksAndSecurity(t *testing.T) {
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		tk := mgr.GetTask("sys:apt-update")
-		if tk != nil && (tk.Status == "success" || (nonRootLinux && tk.Status == "failed")) {
+		if tk != nil && tk.Status == "success" {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	tk := mgr.GetTask("sys:apt-update")
-	if nonRootLinux {
-		// Pada runner CI Linux non-root, apt-get update ditolak lock APT (exit 100); pastikan task tetap tereksekusi & tercatat
-		if tk == nil || (tk.Status != "success" && tk.Status != "failed") || !strings.Contains(tk.Logs, "apt-get update") {
-			t.Fatalf("ekspektasi task sys:apt-update tereksekusi pada Linux non-root, dapat %+v", tk)
-		}
-	} else if tk == nil || tk.Status != "success" {
-		t.Fatalf("ekspektasi task sys:apt-update sukses, dapat %+v", tk)
+	var ranCmd string
+	select {
+	case ranCmd = <-ranCh:
+	default:
+	}
+	if tk == nil || tk.Status != "success" || ranCmd != "apt-get update" || !strings.Contains(tk.Logs, "Reading package lists...") {
+		t.Fatalf("ekspektasi task sys:apt-update sukses dengan perintah apt-get update, dapat ran=%q task=%+v", ranCmd, tk)
 	}
 	if len(mgr.ListTasks()) == 0 {
 		t.Fatal("ListTasks harus memuat task yang baru dijalankan")
@@ -163,5 +169,20 @@ func TestManagerCatalogBundlesTasksAndSecurity(t *testing.T) {
 	det, err := mgr.InspectPackage(ctx, "nginx")
 	if err != nil || det == nil || det.Name != "nginx" {
 		t.Fatalf("InspectPackage nginx gagal: det=%+v err=%v", det, err)
+	}
+}
+
+func TestRunStreamingCommandCapturesOutput(t *testing.T) {
+	mgr := NewManager()
+	task := &InstallTask{AppID: "test:stream", Status: "running"}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Gunakan biner go yang pasti tersedia di seluruh lingkungan test Linux & Windows
+	if err := mgr.runStreamingCommand(ctx, task, "go", "version"); err != nil {
+		t.Fatalf("runStreamingCommand go version gagal: %v", err)
+	}
+	if !strings.Contains(task.Logs, "go version") {
+		t.Fatalf("ekspektasi output streaming memuat 'go version', dapat %q", task.Logs)
 	}
 }
