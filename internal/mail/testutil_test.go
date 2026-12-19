@@ -5,8 +5,14 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 )
 
 // startFakeSMTP menjalankan server SMTP minimal di loopback dan mengirim setiap DATA ke channel
@@ -64,5 +70,74 @@ func serveFakeSMTP(conn net.Conn, got chan<- []byte) {
 		default:
 			fmt.Fprint(conn, "250 ok\r\n")
 		}
+	}
+}
+
+// newTestService membuat Service tanpa guard IP (loopback diizinkan) untuk pengujian
+func newTestService(t *testing.T) *Service {
+	t.Helper()
+	svc, err := NewService(Options{HTTPClient: &http.Client{Timeout: 5 * time.Second}, Hostname: "panel.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Close)
+	return svc
+}
+
+type testEnv struct {
+	svc     *Service
+	user    *imapmemserver.User
+	acct    Account
+	smtpGot <-chan []byte
+}
+
+// newTestEnv menjalankan IMAP in-memory nyata (go-imap imapmemserver) + SMTP palsu di loopback
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	mem := imapmemserver.New()
+	user := imapmemserver.NewUser("alice", "secret")
+	_ = user.Create("INBOX", nil) // INBOX bisa jadi sudah dibuat otomatis
+	for _, name := range []string{"Sent", "Drafts", "Trash", "Archive"} {
+		if err := user.Create(name, nil); err != nil {
+			t.Fatalf("gagal membuat folder %s: %v", name, err)
+		}
+	}
+	mem.AddUser(user)
+	srv := imapserver.New(&imapserver.Options{
+		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return mem.NewSession(), nil, nil
+		},
+		Caps:         imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapIMAP4rev2: {}},
+		InsecureAuth: true,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	smtpEP, got := startFakeSMTP(t)
+	acct := Account{
+		ID: 7, Email: "alice@example.test", DisplayName: "Alice", Username: "alice", Password: "secret",
+		IMAP: Endpoint{Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, Security: SecurityNone},
+		SMTP: smtpEP,
+	}
+	return &testEnv{svc: newTestService(t), user: user, acct: acct, smtpGot: got}
+}
+
+// seed menambahkan satu email HTML ke folder langsung di server
+func (e *testEnv) seed(t *testing.T, folder, subject, body string) {
+	t.Helper()
+	raw := crlf(fmt.Sprintf("From: Bob <bob@example.test>\nTo: alice@example.test\nSubject: %s\n"+
+		"Date: Mon, 01 Jan 2024 10:00:00 +0000\nMessage-ID: <%s@example.test>\nMIME-Version: 1.0\n"+
+		"Content-Type: text/html; charset=utf-8\n\n%s\n", subject, strings.ReplaceAll(subject, " ", "-"), body))
+	e.seedRaw(t, folder, raw)
+}
+
+func (e *testEnv) seedRaw(t *testing.T, folder, raw string) {
+	t.Helper()
+	if _, err := e.user.Append(folder, bytes.NewReader([]byte(raw)), &imap.AppendOptions{Time: time.Now()}); err != nil {
+		t.Fatalf("gagal seed pesan: %v", err)
 	}
 }

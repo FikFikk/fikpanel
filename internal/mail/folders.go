@@ -1,0 +1,130 @@
+package mail
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+)
+
+// Tebakan role berdasarkan nama folder umum (fallback bila server tanpa SPECIAL-USE)
+var roleByName = map[string]FolderRole{
+	"sent": RoleSent, "sent items": RoleSent, "sent messages": RoleSent, "sent mail": RoleSent, "terkirim": RoleSent,
+	"drafts": RoleDrafts, "draft": RoleDrafts, "draf": RoleDrafts,
+	"trash": RoleTrash, "deleted items": RoleTrash, "deleted messages": RoleTrash, "bin": RoleTrash, "sampah": RoleTrash,
+	"junk": RoleJunk, "spam": RoleJunk, "junk e-mail": RoleJunk,
+	"archive": RoleArchive, "archives": RoleArchive, "arsip": RoleArchive,
+}
+
+var roleOrder = map[FolderRole]int{RoleInbox: 0, RoleDrafts: 1, RoleSent: 2, RoleArchive: 3, RoleJunk: 4, RoleTrash: 5, RoleNone: 6}
+
+func hasAttr(attrs []imap.MailboxAttr, want imap.MailboxAttr) bool {
+	for _, a := range attrs {
+		if strings.EqualFold(string(a), string(want)) {
+			return true
+		}
+	}
+	return false
+}
+
+func roleOf(l *imap.ListData) FolderRole {
+	if strings.EqualFold(l.Mailbox, "INBOX") {
+		return RoleInbox
+	}
+	special := map[imap.MailboxAttr]FolderRole{
+		imap.MailboxAttrSent: RoleSent, imap.MailboxAttrDrafts: RoleDrafts, imap.MailboxAttrTrash: RoleTrash,
+		imap.MailboxAttrJunk: RoleJunk, imap.MailboxAttrArchive: RoleArchive,
+	}
+	for attr, role := range special {
+		if hasAttr(l.Attrs, attr) {
+			return role
+		}
+	}
+	name := strings.ToLower(l.Mailbox)
+	if l.Delim != 0 {
+		if i := strings.LastIndexByte(name, byte(l.Delim)); i >= 0 {
+			name = name[i+1:]
+		}
+	}
+	return roleByName[name]
+}
+
+// Folders mengembalikan daftar folder + jumlah total/belum dibaca (LIST-STATUS bila didukung)
+func (s *Service) Folders(ctx context.Context, a Account) ([]Folder, error) {
+	key := a.poolKey() + "|folders"
+	if f, ok := s.folders.Get(key); ok {
+		return f, nil
+	}
+	var out []Folder
+	err := s.pool.With(ctx, a, func(c *imapclient.Client) error {
+		caps := c.Caps()
+		opts := &imap.ListOptions{ReturnSpecialUse: caps.Has(imap.CapSpecialUse)}
+		withStatus := caps.Has(imap.CapListStatus) || caps.Has(imap.CapIMAP4rev2)
+		if withStatus {
+			opts.ReturnStatus = &imap.StatusOptions{NumMessages: true, NumUnseen: true}
+		}
+		list, err := c.List("", "*", opts).Collect()
+		if err != nil {
+			return fmt.Errorf("LIST folder gagal: %w", err)
+		}
+		out = make([]Folder, 0, len(list))
+		for _, l := range list {
+			f := Folder{
+				Name:     l.Mailbox,
+				Role:     roleOf(l),
+				NoSelect: hasAttr(l.Attrs, imap.MailboxAttrNoSelect) || hasAttr(l.Attrs, imap.MailboxAttrNonExistent),
+			}
+			if l.Delim != 0 {
+				f.Delim = string(l.Delim)
+			}
+			st := l.Status
+			if st == nil && !withStatus && !f.NoSelect {
+				var serr error
+				if st, serr = c.Status(l.Mailbox, &imap.StatusOptions{NumMessages: true, NumUnseen: true}).Wait(); serr != nil {
+					if isConnBroken(serr) {
+						return serr
+					}
+					st = nil
+				}
+			}
+			if st != nil {
+				if st.NumMessages != nil {
+					f.Total = *st.NumMessages
+				}
+				if st.NumUnseen != nil {
+					f.Unseen = *st.NumUnseen
+				}
+			}
+			out = append(out, f)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if roleOrder[out[i].Role] != roleOrder[out[j].Role] {
+			return roleOrder[out[i].Role] < roleOrder[out[j].Role]
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	s.folders.Put(key, out, int64(len(out))*160)
+	return out, nil
+}
+
+// roleFolder mencari nama folder untuk role tertentu; string kosong bila tidak ada
+func (s *Service) roleFolder(ctx context.Context, a Account, role FolderRole) (string, error) {
+	folders, err := s.Folders(ctx, a)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range folders {
+		if f.Role == role && !f.NoSelect {
+			return f.Name, nil
+		}
+	}
+	return "", nil
+}
