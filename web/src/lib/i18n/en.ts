@@ -15,6 +15,7 @@ export const dictEN: Record<TranslationKey, string> = {
   'nav.item.website': 'Websites',
   'nav.item.php': 'PHP Manager',
   'nav.item.appstore': 'App Store',
+  'nav.item.mail': 'Webmail',
   'nav.item.databases': 'Databases',
   'nav.item.files': 'Files',
   'nav.item.docker': 'Docker',

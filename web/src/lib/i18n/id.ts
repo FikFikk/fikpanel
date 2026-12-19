@@ -14,6 +14,7 @@ export const dictID = {
   'nav.item.website': 'Website',
   'nav.item.php': 'PHP Manager',
   'nav.item.appstore': 'App Store',
+  'nav.item.mail': 'Webmail',
   'nav.item.databases': 'Database',
   'nav.item.files': 'Berkas',
   'nav.item.docker': 'Docker',

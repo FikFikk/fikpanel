@@ -26,6 +26,7 @@
     backup: () => import('./routes/Backup.svelte'),
     node: () => import('./routes/NodeManager.svelte'),
     appstore: () => import('./routes/AppStore.svelte'),
+    mail: () => import('./routes/Mail.svelte'),
     dns: () => import('./routes/DNSManager.svelte'),
     php: () => import('./routes/PHPManager.svelte'),
     system: () => import('./routes/SystemManager.svelte'),
@@ -282,6 +283,7 @@
         return { onNotify: notify, studioFullscreen: dockerStudioFullscreen, currentUser };
       case 'terminal':
       case 'security':
+      case 'mail':
         return {};
       default:
         return { onNotify: notify };
