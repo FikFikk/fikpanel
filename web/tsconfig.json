@@ -8,6 +8,7 @@
     "checkJs": false,
     "isolatedModules": true,
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
     "strict": false,
     "noEmit": true,
     "skipLibCheck": true,
