@@ -113,7 +113,7 @@ func runUptimeProbe(ctx context.Context, m *store.UptimeMonitor) probeOutcome {
 	if err != nil {
 		return probeOutcome{Status: "down", LatencyMs: time.Since(start).Milliseconds(), SSLDays: -1, ErrMsg: err.Error()}
 	}
-	req.Header.Set("User-Agent", "FikPanel-UptimeMonitor/0.7.16")
+	req.Header.Set("User-Agent", "FikPanel-UptimeMonitor/0.8.0")
 
 	resp, err := client.Do(req)
 	lat := time.Since(start).Milliseconds()

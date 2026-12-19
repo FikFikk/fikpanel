@@ -100,6 +100,16 @@ FikPanel adalah panel kontrol server Linux ringan berbasis Go (`cmd/fikpanel`, `
   - I11 Produksi menyajikan header `Content-Security-Policy` ketat tanpa `unsafe-inline` pada `script-src`. Enforced: `internal/server/server.go` `registerRoutes`.
 - sinks: rendering DOM Svelte, `window.open`/tautan eksternal, WebSocket/EventSource, localStorage.
 
+### S8 Webmail Gateway, IMAP/SMTP Pool & Signed Image Proxy (v0.8.0)
+- paths: `internal/mail/**`, `internal/store/mail.go`, `internal/store/migrations/025_mail_accounts.sql`, `internal/server/mail_routes.go`, `web/src/lib/mail/**`, `web/src/routes/Mail.svelte`, `web/src/routes/mail/**`
+- reached by: P1 (hanya `GET /api/mail/img` berotorisasi HMAC + pengirim email eksternal melalui badan MIME/HTML/lampiran), P5, P6
+- input: isi email tak tepercaya (header, MIME, HTML, `cid:`, gambar remote, lampiran), parameter akun IMAP/SMTP, query pencarian & batch UID
+- invariants:
+  - I15 Kredensial akun webmail dienkripsi AES-256-GCM at-rest (`password_enc`), terisolasi ketat per `user_id`, tidak pernah dikembalikan/dicatat pada API/log/audit, dan penggunaan ulang password tersimpan saat `test`/`update` hanya diizinkan bila `(imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, username)` tidak berubah (`sameMailCredentialsTarget`). Enforced: `internal/store/mail.go`, `internal/server/mail_routes.go`.
+  - I16 HTML email disanitasi dua lapis (pre-pass tokenizer membuang `srcset`/`background`/`cite`/`usemap`/`id`/href non-absolut + `bluemonday` dengan kebijakan data URI raster-only tanpa SVG & regex atribut ketat) lalu dirender di `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc=...>` dengan meta CSP `default-src 'none'; script-src 'none'; img-src <origin>/api/mail/img data:`; gambar remote diblokir secara default dan hanya dimuat lewat `GET /api/mail/img` bertanda tangan HMAC-SHA256 + anti-SSRF (`blockPrivate=true`, `100.64.0.0/10` diblokir, raster-only ≤ 5 MB, semaphore 8 + rate limit); lampiran dipaksa `application/octet-stream` + `attachment` + `nosniff` + `CSP: sandbox` kecuali pratinjau raster aman. Enforced: `internal/mail/sanitize.go`, `internal/mail/proxy.go`, `internal/server/mail_routes.go`, `internal/server/ssrf.go`, `web/src/lib/mail/html-frame.ts`, `web/src/routes/mail/MailFrame.svelte`.
+  - I17 Dialer IMAP/SMTP memvalidasi IP hasil resolusi DNS di `net.Dialer.Control` (memblokir metadata/link-local/`100.64.0.0/10`), mewajibkan TLS ≥ 1.2 (mode `none` hanya untuk loopback), memaksa `From` = alamat akun, membatasi pengiriman 10/menit/akun serta probe akun 10/menit/user dan autoconfig 20/menit/user, serta memetakan gagal login IMAP/SMTP ke HTTP `422` (bukan `401`). Enforced: `internal/mail/dialer.go`, `internal/mail/validate.go`, `internal/mail/send.go`, `internal/server/mail_routes.go`.
+- sinks: koneksi TCP/TLS IMAP & SMTP, proxy HTTP gambar eksternal, rendering iframe `srcdoc`, unduhan lampiran biner, stream SSE `/api/mail/accounts/{id}/events`.
+
 ## Global invariants
 - G1 Setiap operasi keamanan sensitif mencatat audit trail ke SQLite (`RecordAudit`). Enforced: `internal/store/**`.
 - G2 Mode proxy dev Vite (`127.0.0.1:5173`) nonaktif di produksi kecuali `--dev` eksplisit. Enforced: `internal/server/server.go` `SetDevMode`.
