@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	mailJSONLimit   = 64 << 10
-	mailUploadLimit = mail.MaxOutgoingBytes + (2 << 20) // lampiran + payload + overhead multipart
+	mailJSONLimit          = 64 << 10
+	mailUploadLimit        = mail.MaxOutgoingBytes + (2 << 20) // lampiran + payload + overhead multipart
+	msgReenterMailPassword = "masukkan ulang password saat mengubah host, port, keamanan, atau username server email"
 )
 
 // panelHostname dipakai untuk EHLO SMTP & domain Message-ID (disanitasi lagi oleh mail.NewService)
@@ -195,6 +196,17 @@ func (s *Server) handleMailCreateAccount(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, map[string]any{"account": acc})
 }
 
+// sameMailCredentialsTarget memastikan host/port/keamanan IMAP & SMTP serta username sama sebelum password lama dipakai ulang
+func sameMailCredentialsTarget(cur, next *store.MailAccount) bool {
+	return strings.EqualFold(strings.TrimSpace(cur.IMAPHost), strings.TrimSpace(next.IMAPHost)) &&
+		cur.IMAPPort == next.IMAPPort &&
+		strings.TrimSpace(cur.IMAPSecurity) == strings.TrimSpace(next.IMAPSecurity) &&
+		strings.EqualFold(strings.TrimSpace(cur.SMTPHost), strings.TrimSpace(next.SMTPHost)) &&
+		cur.SMTPPort == next.SMTPPort &&
+		strings.TrimSpace(cur.SMTPSecurity) == strings.TrimSpace(next.SMTPSecurity) &&
+		strings.TrimSpace(cur.Username) == strings.TrimSpace(next.Username)
+}
+
 func (s *Server) handleMailUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	user, cur, ok := s.mailAccountFromPath(w, r)
 	if !ok {
@@ -213,6 +225,11 @@ func (s *Server) handleMailUpdateAccount(w http.ResponseWriter, r *http.Request)
 	}
 	probe := *next
 	if probe.Password == "" {
+		// Tolak penggunaan ulang password tersimpan bila tujuan server atau username berubah (cegah eksfiltrasi kredensial)
+		if !sameMailCredentialsTarget(cur, next) {
+			writeMailError(w, fmt.Errorf("%w: %s", mail.ErrInvalid, msgReenterMailPassword))
+			return
+		}
 		probe.Password = cur.Password
 	}
 	if err := s.mail.Test(r.Context(), toMailAccount(&probe)); err != nil {
@@ -258,6 +275,11 @@ func (s *Server) handleMailTestAccount(w http.ResponseWriter, r *http.Request) {
 		cur, err := s.store.GetMailAccount(r.Context(), user.ID, in.ID)
 		if err != nil {
 			writeMailError(w, err)
+			return
+		}
+		// Tolak pengiriman password tersimpan ke endpoint atau username baru
+		if !sameMailCredentialsTarget(cur, acc) {
+			writeMailError(w, fmt.Errorf("%w: %s", mail.ErrInvalid, msgReenterMailPassword))
 			return
 		}
 		acc.Password = cur.Password
@@ -482,8 +504,10 @@ type composePayload struct {
 // parseComposeRequest membaca form multipart (payload JSON + files[]) dengan batas ukuran ketat
 func parseComposeRequest(w http.ResponseWriter, r *http.Request) (mail.SendRequest, error) {
 	var req mail.SendRequest
-	// Unggahan 25 MB di koneksi lambat dapat melebihi ReadTimeout global 30 detik
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Minute))
+	// Unggahan 25 MB dan pemrosesan kirim di koneksi lambat dapat melebihi timeout global (read 30s, write 180s)
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Minute))
+	_ = rc.SetWriteDeadline(time.Now().Add(7 * time.Minute))
 	r.Body = http.MaxBytesReader(w, r.Body, mailUploadLimit)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		var mbe *http.MaxBytesError
@@ -512,7 +536,12 @@ func parseComposeRequest(w http.ResponseWriter, r *http.Request) (mail.SendReque
 		To: to, Cc: cc, Bcc: bcc, Subject: strings.TrimSpace(p.Subject), Text: p.Text,
 		InReplyTo: strings.Trim(p.InReplyTo, "<> "), References: p.References,
 	}
-	for _, fh := range r.MultipartForm.File["files"] {
+	files := r.MultipartForm.File["files"]
+	// Tolak lebih dari 20 lampiran sebelum membaca seluruh isi berkas ke memori
+	if len(files) > 20 {
+		return req, fmt.Errorf("%w: jumlah lampiran maksimal 20 file", mail.ErrInvalid)
+	}
+	for _, fh := range files {
 		f, err := fh.Open()
 		if err != nil {
 			return req, fmt.Errorf("gagal membuka lampiran %s: %w", fh.Filename, err)

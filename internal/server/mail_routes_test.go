@@ -2,10 +2,17 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"fikpanel/internal/mail"
+	"fikpanel/internal/store"
 )
 
 func mailRequest(method, path, body string, cookie *http.Cookie) *http.Request {
@@ -83,5 +90,82 @@ func TestMailImageProxyRejectsBadSignature(t *testing.T) {
 	}
 	if rec.Header().Get("Cross-Origin-Resource-Policy") == "same-origin" {
 		t.Fatal("endpoint proxy gambar tidak boleh memakai CORP same-origin")
+	}
+}
+
+func seedTestMailAccount(t *testing.T, srv *Server, cookie *http.Cookie) int64 {
+	t.Helper()
+	ctx := context.Background()
+	user, err := srv.store.GetSessionUser(ctx, cookie.Value)
+	if err != nil {
+		t.Fatalf("gagal membaca user sesi: %v", err)
+	}
+	id, err := srv.store.CreateMailAccount(ctx, &store.MailAccount{
+		UserID: user.ID, Label: "Utama", Email: "user@example.test", DisplayName: "User",
+		IMAPHost: "imap.example.test", IMAPPort: 993, IMAPSecurity: "tls",
+		SMTPHost: "smtp.example.test", SMTPPort: 465, SMTPSecurity: "tls",
+		Username: "user@example.test", Password: "secret-password", RemoteImages: "ask", SaveSent: true,
+	})
+	if err != nil {
+		t.Fatalf("gagal membuat akun uji: %v", err)
+	}
+	return id
+}
+
+func TestMailTestAccountRejectsEndpointChangeWithoutPassword(t *testing.T) {
+	srv, cookie, cleanup := setupTestServerWithCookie(t)
+	defer cleanup()
+	id := seedTestMailAccount(t, srv, cookie)
+	body := fmt.Sprintf(`{"id":%d,"email":"user@example.test","imap_host":"evil.example.test","imap_port":993,"imap_security":"tls",
+		"smtp_host":"smtp.example.test","smtp_port":465,"smtp_security":"tls","username":"user@example.test","password":""}`, id)
+	rec := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(rec, mailRequest(http.MethodPost, "/api/mail/accounts/test", body, cookie))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "masukkan ulang password") {
+		t.Fatalf("perubahan imap_host tanpa password harus 400, dapat %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMailUpdateAccountRejectsEndpointChangeWithoutPassword(t *testing.T) {
+	srv, cookie, cleanup := setupTestServerWithCookie(t)
+	defer cleanup()
+	id := seedTestMailAccount(t, srv, cookie)
+	body := `{"email":"user@example.test","imap_host":"imap.example.test","imap_port":993,"imap_security":"tls",
+		"smtp_host":"evil.example.test","smtp_port":465,"smtp_security":"tls","username":"user@example.test","password":""}`
+	rec := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(rec, mailRequest(http.MethodPut, fmt.Sprintf("/api/mail/accounts/%d", id), body, cookie))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "masukkan ulang password") {
+		t.Fatalf("perubahan smtp_host tanpa password harus 400, dapat %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWriteMailErrorMapsAuthFailedTo422(t *testing.T) {
+	for _, err := range []error{mail.ErrAuthFailed, fmt.Errorf("IMAP: %w", mail.ErrAuthFailed)} {
+		rec := httptest.NewRecorder()
+		writeMailError(rec, err)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("ErrAuthFailed harus dipetakan ke 422 (bukan 401), dapat %d %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestParseComposeRequestRejectsOver20Files(t *testing.T) {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("payload", `{"to":"b@example.test","subject":"Uji","text":"Halo"}`)
+	for i := range 21 {
+		fw, err := mw.CreateFormFile("files", fmt.Sprintf("f-%d.txt", i))
+		if err != nil {
+			t.Fatalf("gagal membuat part file: %v", err)
+		}
+		_, _ = fw.Write([]byte("x"))
+	}
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/mail/accounts/1/send", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	_, err := parseComposeRequest(rec, req)
+	if !errors.Is(err, mail.ErrInvalid) {
+		t.Fatalf("lebih dari 20 lampiran harus gagal dengan ErrInvalid, dapat %v", err)
 	}
 }
