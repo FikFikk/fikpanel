@@ -9,7 +9,7 @@ export function formatAddress(addr: MailAddress): string {
   const email = (addr.email || '').trim();
   const name = (addr.name || '').trim();
   if (!name) return email;
-  if (/[",;<>()]/.test(name)) {
+  if (/[",;<>():@[\]\\.]/.test(name)) {
     return `"${name.replace(/["\\]/g, '')}" <${email}>`;
   }
   return `${name} <${email}>`;

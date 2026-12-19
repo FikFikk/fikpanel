@@ -33,7 +33,7 @@ export function splitLinks(text: string): TextSegment[] {
     const clean = raw.replace(TRAILING_PUNCT_RE, '');
     const trailing = raw.slice(clean.length);
 
-    if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    if (/^https?:\/\/[^/\s]+/.test(clean)) {
       out.push({ kind: 'link', text: clean, href: clean });
     } else if (clean.includes('@')) {
       out.push({ kind: 'link', text: clean, href: `mailto:${clean}` });

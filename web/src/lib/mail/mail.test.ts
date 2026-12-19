@@ -62,6 +62,11 @@ describe('linkify', () => {
     const parts = splitLinks('javascript:al' + 'ert(1) data:text/html,x');
     assert.equal(parts.every((p) => p.kind === 'text'), true);
   });
+
+  it('tidak menautkan skema http(s) kosong tanpa host', () => {
+    const parts = splitLinks('contoh https://...');
+    assert.equal(parts.every((p) => p.kind === 'text'), true);
+  });
 });
 
 describe('compose helpers', () => {
@@ -83,6 +88,8 @@ describe('compose helpers', () => {
     assert.equal(d.forward_folder, 'INBOX');
     assert.equal(d.forward_uid, 42);
     assert.equal(formatAddress({ name: 'Bob, Jr.', email: 'bob@example.test' }), '"Bob, Jr." <bob@example.test>');
+    assert.equal(formatAddress({ name: 'info@vendor.test', email: 'noreply@vendor.test' }), '"info@vendor.test" <noreply@vendor.test>');
+    assert.equal(formatAddress({ name: 'Tiket: 123', email: 's@example.test' }), '"Tiket: 123" <s@example.test>');
   });
 
   it('menolak lampiran melebihi 25 MB atau lebih dari 20 file', () => {
