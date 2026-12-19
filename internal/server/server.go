@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,6 +23,7 @@ import (
 	"fikpanel/internal/database"
 	"fikpanel/internal/discovery"
 	"fikpanel/internal/k8s"
+	"fikpanel/internal/mail"
 	"fikpanel/internal/metrics"
 	"fikpanel/internal/nginx"
 	"fikpanel/internal/node"
@@ -61,6 +63,7 @@ type Server struct {
 	cloudflare       *cloudflare.Client
 	termSecrets      *terminal.SecretBox
 	sshPool          *terminal.SSHPool
+	mail             *mail.Service
 	limiter          *RateLimiter
 	mcpLimiter       *RateLimiter
 	version          string
@@ -166,6 +169,22 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 		mcpLimiter:       NewRateLimiter(),
 	}
 	srv.bgCtx, srv.bgCancel = context.WithCancel(context.Background())
+	// Gateway webmail: dial IMAP/SMTP lewat guard IP anti-SSRF, proxy gambar lewat klien yang memblokir IP privat
+	mailSvc, err := mail.NewService(mail.Options{
+		Guard: func(ip net.IP) error {
+			if isMetadataOrLinkLocalIP(ip) {
+				return errors.New("alamat metadata/link-local diblokir")
+			}
+			return nil
+		},
+		HTTPClient: newSSRFSafeClient(10*time.Second, true, true),
+		Hostname:   panelHostname(),
+	})
+	if err != nil {
+		srv.bgCancel()
+		return nil, fmt.Errorf("gagal inisialisasi webmail: %w", err)
+	}
+	srv.mail = mailSvc
 	srv.cronMgr.SetFailureCallback(srv.notifyCronFailure)
 	srv.cronMgr.Start(srv.bgCtx)
 	srv.sshPool.StartJanitor(srv.bgCtx)
@@ -551,6 +570,26 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/auth/vault/unlock/passkey/finish", s.AuthMiddleware(http.HandlerFunc(s.handleVaultUnlockPasskeyFinish)))
 	s.mux.Handle("POST /api/auth/vault/lock", s.AuthMiddleware(http.HandlerFunc(s.handleVaultLock)))
 
+	// Webmail (IMAP/SMTP) — semua rute wajib sesi, kecuali proxy gambar bertanda tangan HMAC
+	auth := func(h http.HandlerFunc) http.Handler { return s.AuthMiddleware(h) }
+	s.mux.Handle("GET /api/mail/accounts", auth(s.handleMailListAccounts))
+	s.mux.Handle("POST /api/mail/accounts", auth(s.handleMailCreateAccount))
+	s.mux.Handle("POST /api/mail/accounts/test", auth(s.handleMailTestAccount))
+	s.mux.Handle("PUT /api/mail/accounts/{id}", auth(s.handleMailUpdateAccount))
+	s.mux.Handle("DELETE /api/mail/accounts/{id}", auth(s.handleMailDeleteAccount))
+	s.mux.Handle("POST /api/mail/autoconfig", auth(s.handleMailAutoconfig))
+	s.mux.Handle("GET /api/mail/accounts/{id}/folders", auth(s.handleMailFolders))
+	s.mux.Handle("GET /api/mail/accounts/{id}/messages", auth(s.handleMailListMessages))
+	s.mux.Handle("GET /api/mail/accounts/{id}/messages/{uid}", auth(s.handleMailGetMessage))
+	s.mux.Handle("GET /api/mail/accounts/{id}/messages/{uid}/attachments/{part}", auth(s.handleMailAttachment))
+	s.mux.Handle("POST /api/mail/accounts/{id}/messages/flags", auth(s.handleMailFlags))
+	s.mux.Handle("POST /api/mail/accounts/{id}/messages/move", auth(s.handleMailMove))
+	s.mux.Handle("POST /api/mail/accounts/{id}/messages/delete", auth(s.handleMailDelete))
+	s.mux.Handle("POST /api/mail/accounts/{id}/send", auth(s.handleMailSend))
+	s.mux.Handle("POST /api/mail/accounts/{id}/drafts", auth(s.handleMailSaveDraft))
+	s.mux.Handle("GET /api/mail/accounts/{id}/events", auth(s.handleMailEvents))
+	s.mux.HandleFunc("GET /api/mail/img", s.handleMailImageProxy)
+
 	// Manajemen Database & Engine Terkelola (Database Command Center)
 	s.mux.Handle("GET /api/databases/engines", s.AuthMiddleware(http.HandlerFunc(s.handleListEngines)))
 	s.mux.Handle("POST /api/databases/install", s.AuthMiddleware(http.HandlerFunc(s.handleInstallDatabase)))
@@ -804,6 +843,9 @@ func (s *Server) Start() error {
 // Shutdown menghentikan server secara graceful dengan batas waktu
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.bgCancel()
+	if s.mail != nil {
+		s.mail.Close()
+	}
 	if s.redirectSrv != nil {
 		_ = s.redirectSrv.Shutdown(ctx)
 	}

@@ -141,7 +141,8 @@ func (s *Server) SecurityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
-		if !strings.HasPrefix(r.URL.Path, "/api/sites/error-pages/preview") {
+		// Proxy gambar webmail dimuat dari iframe sandbox ber-origin opaque sehingga butuh CORP cross-origin
+		if !strings.HasPrefix(r.URL.Path, "/api/sites/error-pages/preview") && r.URL.Path != "/api/mail/img" {
 			w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		}
 		next.ServeHTTP(w, r)
