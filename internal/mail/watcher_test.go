@@ -1,6 +1,9 @@
 package mail
 
 import (
+	"errors"
+	"net"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -72,8 +75,42 @@ func TestWatcherStopsOnAuthFailure(t *testing.T) {
 	defer cancel()
 	waitEvent(t, ch, "error", 5*time.Second)
 	waitClosed(t, ch)
+	env.svc.watcher.mu.Lock()
+	n := len(env.svc.watcher.subs)
+	env.svc.watcher.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("watch harus dihapus setelah gagal autentikasi, dapat %d", n)
+	}
 	// Panggil cancel dua kali harus aman (tidak panic double-close)
 	cancel()
+}
+
+func TestWatcherStopsOnBlockedHost(t *testing.T) {
+	svc, err := NewService(Options{
+		Guard:      func(ip net.IP) error { return errors.New("diblokir untuk pengujian") },
+		HTTPClient: &http.Client{Timeout: 5 * time.Second},
+		Hostname:   "panel.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	acct := Account{
+		ID: 8, Email: "alice@example.test", Username: "alice", Password: "secret",
+		IMAP: Endpoint{Host: "127.0.0.1", Port: 143, Security: SecurityNone},
+		SMTP: Endpoint{Host: "127.0.0.1", Port: 25, Security: SecurityNone},
+	}
+	ch, cancel := svc.Watch(acct)
+	defer cancel()
+	waitEvent(t, ch, "error", 5*time.Second)
+	waitClosed(t, ch)
+	svc.watcher.mu.Lock()
+	n := len(svc.watcher.subs)
+	svc.watcher.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("watch harus dihapus setelah ErrBlockedHost, dapat %d", n)
+	}
 }
 
 func TestWatcherCancelLastListenerCleansUp(t *testing.T) {

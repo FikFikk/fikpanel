@@ -128,7 +128,7 @@ func (w *Watcher) close() {
 	}
 }
 
-// run menjaga sesi IDLE tetap hidup dengan backoff eksponensial; berhenti permanen bila login ditolak
+// run menjaga sesi IDLE tetap hidup dengan backoff eksponensial; berhenti permanen untuk error fatal (auth/blokir/validasi)
 func (w *Watcher) run(ctx context.Context, a Account, key string, wt *watch) {
 	backoff := time.Second
 	for {
@@ -138,8 +138,8 @@ func (w *Watcher) run(ctx context.Context, a Account, key string, wt *watch) {
 			return
 		}
 		w.broadcast(key, wt, Event{Type: "error", Folder: "INBOX"})
-		if errors.Is(err, ErrAuthFailed) {
-			log.Printf("webmail watcher akun %d berhenti: login ditolak", a.ID)
+		if errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrBlockedHost) || errors.Is(err, ErrInvalid) {
+			log.Printf("webmail watcher akun %d berhenti: %v", a.ID, err)
 			w.dropWatch(key, wt)
 			return
 		}
@@ -183,7 +183,8 @@ func (w *Watcher) session(ctx context.Context, a Account, key string, wt *watch)
 		return err
 	}
 	defer pc.close()
-	stop := context.AfterFunc(ctx, func() { _ = pc.raw.SetDeadline(time.Now()) })
+	// Tutup socket langsung saat ctx batal karena imapclient menimpa deadline secara internal
+	stop := context.AfterFunc(ctx, func() { _ = pc.raw.Close() })
 	defer stop()
 
 	if ctx.Err() != nil {
@@ -215,13 +216,13 @@ func (w *Watcher) session(ctx context.Context, a Account, key string, wt *watch)
 		}
 		done, werr := w.waitIdle(ctx, pc, key, wt, notify)
 		if done || werr != nil {
-			// Paksa deadline segera agar idle.Close() tidak tertahan pada socket mati atau macet
-			_ = pc.raw.SetDeadline(time.Now())
+			// Tutup socket langsung agar idle.Close() tidak tertahan 30s menulis DONE ke socket macet
+			_ = pc.raw.Close()
 			_ = idle.Close()
 			return werr
 		}
 		if ctx.Err() != nil {
-			_ = pc.raw.SetDeadline(time.Now())
+			_ = pc.raw.Close()
 			_ = idle.Close()
 			return nil
 		}
