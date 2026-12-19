@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"fikpanel/internal/ai"
 	"fikpanel/internal/metrics"
@@ -381,5 +382,103 @@ func TestExportPanelConfigRedactsWebhooksWhenVaultLocked(t *testing.T) {
 	}
 	if openBundle.WebhooksRedacted || len(openBundle.Webhooks) != 1 || openBundle.Webhooks[0].WebhookURL != secretHookURL {
 		t.Fatalf("bundle pasca-unlock seharusnya menyertakan URL webhook penuh: %+v", openBundle)
+	}
+}
+
+func TestGitHubSlugAvatarAndEndpointSSRFHardening(t *testing.T) {
+	// 1. Validasi slug repositori owner/name menolak path traversal, query, dan fragment
+	for _, good := range []string{"FikFikk/fikpanel", "org-1/repo_2.js", "a/b"} {
+		if _, _, ok := parseGitHubRepoSlug(good); !ok {
+			t.Fatalf("slug GitHub sah %q seharusnya diterima", good)
+		}
+	}
+	for _, bad := range []string{"", "onlyowner", "a/b/c", "../user/emails", "owner/../other", "owner/repo?x=1", "owner/repo#frag", "-bad/repo", "./repo"} {
+		if _, _, ok := parseGitHubRepoSlug(bad); ok {
+			t.Fatalf("slug GitHub berbahaya %q seharusnya ditolak", bad)
+		}
+	}
+
+	// 2. Validasi URL avatar hanya mengizinkan HTTPS ke host resmi GitHub
+	for _, good := range []string{"https://avatars.githubusercontent.com/u/123?v=4", "https://github.com/octocat.png?size=96"} {
+		if _, ok := validateGitHubAvatarURL(good); !ok {
+			t.Fatalf("URL avatar GitHub sah %q seharusnya diterima", good)
+		}
+	}
+	for _, bad := range []string{
+		"http://github.com/octocat.png",
+		"https://evil.com/a.png",
+		"https://github.com@evil.com/a.png",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://notgithubusercontent.com/x.png",
+		"https://github.com:8443/octocat.png",
+	} {
+		if _, ok := validateGitHubAvatarURL(bad); ok {
+			t.Fatalf("URL avatar berbahaya %q seharusnya ditolak", bad)
+		}
+	}
+
+	// 3. Sanitasi MIME avatar menolak SVG dan HTML agar tidak memicu XSS di origin panel
+	if got := sanitizeAvatarContentType("image/jpeg; charset=utf-8"); got != "image/jpeg" {
+		t.Fatalf("MIME image/jpeg seharusnya dipertahankan, dapat %q", got)
+	}
+	for _, unsafeCT := range []string{"image/svg+xml", "text/html", "application/javascript", ""} {
+		if got := sanitizeAvatarContentType(unsafeCT); got != "image/png" {
+			t.Fatalf("MIME berbahaya %q seharusnya dipaksa ke image/png, dapat %q", unsafeCT, got)
+		}
+	}
+
+	// 4. Uji HTTP endpoint menolak slug/username traversal & koordinat tile di luar batas
+	srv, cookie, cleanup := newTestHardenedServer(t)
+	defer cleanup()
+
+	reqBranch := httptest.NewRequest(http.MethodGet, "/api/sites/git/branches?repo=../../user/emails", nil)
+	reqBranch.AddCookie(cookie)
+	wBranch := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wBranch, reqBranch)
+	if wBranch.Code != http.StatusBadRequest {
+		t.Fatalf("slug traversal pada /api/sites/git/branches seharusnya 400, dapat %d", wBranch.Code)
+	}
+
+	reqAvatar := httptest.NewRequest(http.MethodGet, "/api/sites/git/avatar?u=../../evil", nil)
+	reqAvatar.AddCookie(cookie)
+	wAvatar := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wAvatar, reqAvatar)
+	if wAvatar.Code != http.StatusNotFound {
+		t.Fatalf("username traversal pada /api/sites/git/avatar seharusnya 404, dapat %d", wAvatar.Code)
+	}
+
+	reqTile := httptest.NewRequest(http.MethodGet, "/api/waf/tiles/2/4/1.png", nil)
+	reqTile.AddCookie(cookie)
+	wTile := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(wTile, reqTile)
+	if wTile.Code != http.StatusBadRequest {
+		t.Fatalf("koordinat tile di luar rentang zoom seharusnya 400, dapat %d", wTile.Code)
+	}
+}
+
+func TestPHPVersionTokenAndMetadataTCPBlocking(t *testing.T) {
+	// 1. Token versi PHP untuk path socket Unix /run/php wajib numerik ketat
+	for _, good := range []string{"8.3", "7.4", "8", "8.12"} {
+		if !isValidPHPVersionToken(good) {
+			t.Fatalf("token versi PHP sah %q seharusnya diterima", good)
+		}
+	}
+	for _, bad := range []string{"", "../etc", "8.3/../../x", ".8", "8.", "8.3.1", "8.3;id"} {
+		if isValidPHPVersionToken(bad) {
+			t.Fatalf("token versi PHP berbahaya %q seharusnya ditolak", bad)
+		}
+	}
+
+	// 2. dialUpstreamTCP dan TCP uptime probe wajib memblokir IP cloud metadata 169.254.169.254
+	if dialUpstreamTCP("169.254.169.254", "80", 100*time.Millisecond) {
+		t.Fatalf("dialUpstreamTCP seharusnya menolak alamat cloud metadata 169.254.169.254")
+	}
+	out := runUptimeProbe(t.Context(), &store.UptimeMonitor{
+		MonitorType: "tcp",
+		Target:      "169.254.169.254:80",
+		TimeoutSec:  2,
+	})
+	if out.Status != "down" || !strings.Contains(strings.ToLower(out.ErrMsg), "diblokir") {
+		t.Fatalf("probe TCP uptime ke 169.254.169.254 seharusnya diblokir, dapat: %+v", out)
 	}
 }

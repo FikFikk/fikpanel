@@ -1234,24 +1234,26 @@ func runPostDeploySmokeTest(ctx context.Context, site *store.Site) deployHealthR
 	if strings.TrimSpace(site.Upstream) != "" && (site.Kind == "node" || site.Kind == "go" || site.Kind == "python" || site.Kind == "proxy") {
 		targetURL = strings.TrimRight(site.Upstream, "/") + "/"
 	}
+	parsedTarget, parseErr := url.Parse(targetURL)
+	if parseErr != nil || (parsedTarget.Scheme != "http" && parsedTarget.Scheme != "https") || parsedTarget.Host == "" || parsedTarget.User != nil {
+		return deployHealthResult{OK: false, Summary: "URL upstream smoke test tidak valid"}
+	}
 
 	hctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(hctx, http.MethodGet, targetURL, nil)
+	// #nosec G704 -- smoke test origin situs terkelola divalidasi skema dan dilindungi newSSRFSafeClient
+	req, err := http.NewRequestWithContext(hctx, http.MethodGet, parsedTarget.String(), nil)
 	if err != nil {
 		return deployHealthResult{OK: false, Summary: "Gagal menyusun smoke test: " + err.Error()}
 	}
 	req.Host = site.Domain
 	req.Header.Set("User-Agent", "FikPanel-DeploySmokeTest/1.0")
 
-	client := &http.Client{
-		Timeout: 4 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	// Klien anti-SSRF tetap mengizinkan loopback/upstream lokal namun memblokir IP metadata/link-local & redirect
+	client := newSSRFSafeClient(4*time.Second, false, false)
 
 	started := time.Now()
+	// #nosec G704 -- klien anti-SSRF memblokir alamat metadata cloud, link-local, dan pengalihan otomatis
 	resp, err := client.Do(req)
 	latency := time.Since(started).Milliseconds()
 	if err != nil {

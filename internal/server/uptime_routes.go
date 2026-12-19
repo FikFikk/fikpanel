@@ -96,8 +96,25 @@ func runUptimeProbe(ctx context.Context, m *store.UptimeMonitor) probeOutcome {
 	start := time.Now()
 
 	if strings.EqualFold(m.MonitorType, "tcp") {
+		host, port, splitErr := net.SplitHostPort(strings.TrimSpace(m.Target))
+		if splitErr != nil || host == "" || port == "" {
+			return probeOutcome{Status: "down", LatencyMs: time.Since(start).Milliseconds(), SSLDays: -1, ErrMsg: "format target TCP tidak valid (host:port)"}
+		}
+		ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if lookupErr != nil || len(ips) == 0 {
+			return probeOutcome{Status: "down", LatencyMs: time.Since(start).Milliseconds(), SSLDays: -1, ErrMsg: "gagal menyelesaikan DNS target TCP"}
+		}
+		var safeIP net.IP
+		for _, ipAddr := range ips {
+			if isMetadataOrLinkLocalIP(ipAddr.IP) {
+				return probeOutcome{Status: "down", LatencyMs: time.Since(start).Milliseconds(), SSLDays: -1, ErrMsg: "koneksi ke alamat link-local/metadata diblokir demi keamanan"}
+			}
+			if safeIP == nil {
+				safeIP = ipAddr.IP
+			}
+		}
 		dialer := &net.Dialer{Timeout: timeout}
-		conn, err := dialer.DialContext(ctx, "tcp", strings.TrimSpace(m.Target))
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(safeIP.String(), port))
 		lat := time.Since(start).Milliseconds()
 		if err != nil {
 			return probeOutcome{Status: "down", LatencyMs: lat, SSLDays: -1, ErrMsg: err.Error()}
@@ -109,12 +126,14 @@ func runUptimeProbe(ctx context.Context, m *store.UptimeMonitor) probeOutcome {
 	// Probe HTTP / HTTPS anti-SSRF (memblokir metadata cloud 169.254.169.254 & link-local, serta inspeksi TLS peer)
 	client := newSSRFSafeClient(timeout, false, false)
 
+	// #nosec G704 -- target monitor uptime dieksekusi lewat newSSRFSafeClient yang memblokir metadata/link-local & redirect
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(m.Target), nil)
 	if err != nil {
 		return probeOutcome{Status: "down", LatencyMs: time.Since(start).Milliseconds(), SSLDays: -1, ErrMsg: err.Error()}
 	}
 	req.Header.Set("User-Agent", "FikPanel-UptimeMonitor/0.8.0")
 
+	// #nosec G704 -- klien anti-SSRF menolak IP metadata cloud/link-local dan pengalihan otomatis
 	resp, err := client.Do(req)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {

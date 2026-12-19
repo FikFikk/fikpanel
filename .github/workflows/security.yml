@@ -53,8 +53,9 @@ jobs:
       - name: Install & Run gosec (High Severity/Confidence)
         run: |
           go install github.com/securego/gosec/v2/cmd/gosec@latest
-          # Kecualikan G204 (eksekusi CLI sistem), G304 (pembacaan path terkelola), dan G115 (konversi integer bit tervalidasi)
-          gosec -severity=high -confidence=high -exclude=G204,G304,G115 ./...
+          # Kecualikan G204/G702 (eksekusi CLI sistem), G304/G703 (path berkas terkelola), dan G115 (konversi integer tervalidasi)
+          # Aturan G704 (SSRF taint) tetap aktif untuk memastikan seluruh klien HTTP/dialer terlindungi anti-SSRF
+          gosec -severity=high -confidence=high -exclude=G204,G304,G115,G702,G703 ./...
 
   frontend-security-gate:
     name: Svelte Check, XSS Lint & Dependency Audit

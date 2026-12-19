@@ -119,26 +119,92 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var githubSlugSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+
+// isSafeGitHubSlugSegment memastikan segmen owner atau nama repo GitHub bebas karakter traversal dan query
+func isSafeGitHubSlugSegment(seg string, maxLen int) bool {
+	if seg == "" || len(seg) > maxLen || seg == "." || seg == ".." || strings.Contains(seg, "..") || strings.HasPrefix(seg, "-") {
+		return false
+	}
+	return githubSlugSegmentRe.MatchString(seg)
+}
+
+// parseGitHubRepoSlug memvalidasi slug repositori GitHub agar tepat berformat owner/name yang aman
+func parseGitHubRepoSlug(repo string) (string, string, bool) {
+	parts := strings.Split(strings.TrimSpace(repo), "/")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	if !isSafeGitHubSlugSegment(parts[0], 39) || !isSafeGitHubSlugSegment(parts[1], 100) {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+// validateGitHubAvatarURL memastikan URL avatar hanya menunjuk ke host HTTPS resmi milik GitHub
+func validateGitHubAvatarURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return "", false
+	}
+	if p := u.Port(); p != "" && p != "443" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	allowed := host == "github.com" || host == "avatars.githubusercontent.com" || (strings.HasSuffix(host, ".githubusercontent.com") && !strings.HasPrefix(host, "."))
+	if !allowed {
+		return "", false
+	}
+	return u.String(), true
+}
+
+// sanitizeAvatarContentType membatasi MIME avatar pada gambar raster aman agar tidak dapat mengeksekusi SVG/HTML
+func sanitizeAvatarContentType(raw string) string {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(raw, ";")[0]))
+	switch base {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return base
+	default:
+		return "image/png"
+	}
+}
+
 // handleGitAvatar mem-proxy foto profil GitHub melalui origin panel sendiri agar lolos aturan CSP ketat
 func (s *Server) handleGitAvatar(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	targetURL, _ := s.store.GetSetting(ctx, "github_avatar")
+	storedAvatar, _ := s.store.GetSetting(ctx, "github_avatar")
+	targetURL, ok := validateGitHubAvatarURL(storedAvatar)
 	u := strings.TrimSpace(r.URL.Query().Get("u"))
-	if targetURL == "" && u != "" {
+	if !ok && isSafeGitHubSlugSegment(u, 39) {
 		targetURL = "https://github.com/" + url.PathEscape(u) + ".png?size=96"
+		ok = true
 	}
-	if targetURL == "" {
+	if !ok || targetURL == "" {
 		http.NotFound(w, r)
 		return
 	}
 
-	client := &http.Client{Timeout: 8 * time.Second}
+	// Klien anti-SSRF yang memblokir IP privat/metadata dan membatasi redirect hanya ke host avatar GitHub
+	client := newSSRFSafeClient(8*time.Second, true, true)
+	baseCheckRedirect := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if _, valid := validateGitHubAvatarURL(req.URL.String()); !valid {
+			return fmt.Errorf("redirect avatar ke host di luar GitHub diblokir")
+		}
+		if baseCheckRedirect != nil {
+			return baseCheckRedirect(req, via)
+		}
+		return nil
+	}
+
+	// #nosec G704 -- URL avatar divalidasi hanya ke host HTTPS GitHub dan dilindungi klien anti-SSRF
 	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	req.Header.Set("User-Agent", "FikPanel-Server")
+	// #nosec G704 -- klien anti-SSRF memblokir IP internal/metadata dan membatasi redirect ke host GitHub
 	resp, err := client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
@@ -149,11 +215,8 @@ func (s *Server) handleGitAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "image/png"
-	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", sanitizeAvatarContentType(resp.Header.Get("Content-Type")))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 2*1024*1024))
 }
@@ -475,22 +538,30 @@ func (s *Server) handleGitListRepos(w http.ResponseWriter, r *http.Request) {
 // handleGitListBranches mengambil daftar branch dari repositori GitHub tertentu
 func (s *Server) handleGitListBranches(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
-	if repo == "" || !strings.Contains(repo, "/") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format repo harus owner/name"})
+	owner, repoName, validSlug := parseGitHubRepoSlug(r.URL.Query().Get("repo"))
+	if !validSlug {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format repo harus owner/name yang valid"})
 		return
 	}
+	safeRepoPath := url.PathEscape(owner) + "/" + url.PathEscape(repoName)
 
 	token, _ := s.store.GetSetting(ctx, "github_token")
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/branches?per_page=100", repo)
-	apiReq, _ := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+	apiURL := "https://api.github.com/repos/" + safeRepoPath + "/branches?per_page=100"
+	// #nosec G704 -- host tetap api.github.com dengan slug owner/name tervalidasi ketat
+	apiReq, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "permintaan API GitHub tidak valid"})
+		return
+	}
 	apiReq.Header.Set("Accept", "application/vnd.github+json")
 	apiReq.Header.Set("User-Agent", "FikPanel-Server")
 	if token != "" {
 		apiReq.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Nonaktifkan redirect agar token Bearer GitHub tidak pernah bocor ke host pihak ketiga
+	client := newSSRFSafeClient(10*time.Second, true, false)
+	// #nosec G704 -- permintaan ke host tetap api.github.com dilindungi klien anti-SSRF tanpa redirect
 	resp, err := client.Do(apiReq)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -522,110 +593,125 @@ func (s *Server) handleGitListBranches(w http.ResponseWriter, r *http.Request) {
 	isLaravel := false
 	isFilament := false
 
-	contentsURL := fmt.Sprintf("https://api.github.com/repos/%s/contents", repo)
-	cReq, _ := http.NewRequestWithContext(ctx, "GET", contentsURL, nil)
-	cReq.Header.Set("Accept", "application/vnd.github+json")
-	cReq.Header.Set("User-Agent", "FikPanel-Server")
-	if token != "" {
-		cReq.Header.Set("Authorization", "Bearer "+token)
-	}
-	if cResp, err := client.Do(cReq); err == nil {
-		defer cResp.Body.Close()
-		var files []struct {
-			Name string `json:"name"`
+	contentsURL := "https://api.github.com/repos/" + safeRepoPath + "/contents"
+	// #nosec G704 -- host tetap api.github.com dengan slug owner/name tervalidasi ketat
+	cReq, cReqErr := http.NewRequestWithContext(ctx, "GET", contentsURL, nil)
+	if cReqErr == nil {
+		cReq.Header.Set("Accept", "application/vnd.github+json")
+		cReq.Header.Set("User-Agent", "FikPanel-Server")
+		if token != "" {
+			cReq.Header.Set("Authorization", "Bearer "+token)
 		}
-		if json.NewDecoder(cResp.Body).Decode(&files) == nil && len(files) > 0 {
-			fileSet := make(map[string]bool, len(files))
-			for _, f := range files {
-				fileSet[strings.ToLower(f.Name)] = true
+	}
+	// #nosec G704 -- permintaan ke host tetap api.github.com dilindungi klien anti-SSRF tanpa redirect
+	if cReqErr == nil {
+		if cResp, err := client.Do(cReq); err == nil {
+			defer cResp.Body.Close()
+			var files []struct {
+				Name string `json:"name"`
 			}
-			switch {
-			case fileSet["pnpm-lock.yaml"]:
-				packageManager = "pnpm"
-			case fileSet["yarn.lock"]:
-				packageManager = "yarn"
-			case fileSet["bun.lockb"] || fileSet["bun.lock"]:
-				packageManager = "bun"
-			}
+			if json.NewDecoder(cResp.Body).Decode(&files) == nil && len(files) > 0 {
+				fileSet := make(map[string]bool, len(files))
+				for _, f := range files {
+					fileSet[strings.ToLower(f.Name)] = true
+				}
+				switch {
+				case fileSet["pnpm-lock.yaml"]:
+					packageManager = "pnpm"
+				case fileSet["yarn.lock"]:
+					packageManager = "yarn"
+				case fileSet["bun.lockb"] || fileSet["bun.lock"]:
+					packageManager = "bun"
+				}
 
-			fetchRawFile := func(relPath string) []byte {
-				fURL := fmt.Sprintf("https://api.github.com/repos/%s/contents/%s", repo, relPath)
-				fReq, _ := http.NewRequestWithContext(ctx, "GET", fURL, nil)
-				fReq.Header.Set("Accept", "application/vnd.github.raw")
-				fReq.Header.Set("User-Agent", "FikPanel-Server")
-				if token != "" {
-					fReq.Header.Set("Authorization", "Bearer "+token)
+				fetchRawFile := func(relPath string) []byte {
+					// Batasi pembacaan berkas mentah hanya pada manifest yang diizinkan
+					if relPath != "composer.json" && relPath != "package.json" {
+						return nil
+					}
+					fURL := "https://api.github.com/repos/" + safeRepoPath + "/contents/" + relPath
+					// #nosec G704 -- host tetap api.github.com dengan slug & nama berkas allowlist ketat
+					fReq, fErr := http.NewRequestWithContext(ctx, "GET", fURL, nil)
+					if fErr != nil {
+						return nil
+					}
+					fReq.Header.Set("Accept", "application/vnd.github.raw")
+					fReq.Header.Set("User-Agent", "FikPanel-Server")
+					if token != "" {
+						fReq.Header.Set("Authorization", "Bearer "+token)
+					}
+					// #nosec G704 -- permintaan ke host tetap api.github.com dilindungi klien anti-SSRF tanpa redirect
+					fResp, err := client.Do(fReq)
+					if err != nil {
+						return nil
+					}
+					defer fResp.Body.Close()
+					rawBytes, _ := io.ReadAll(io.LimitReader(fResp.Body, 128*1024))
+					return rawBytes
 				}
-				fResp, err := client.Do(fReq)
-				if err != nil {
-					return nil
-				}
-				defer fResp.Body.Close()
-				rawBytes, _ := io.ReadAll(io.LimitReader(fResp.Body, 128*1024))
-				return rawBytes
-			}
 
-			switch {
-			case fileSet["composer.json"] || fileSet["artisan"]:
-				detectedKind = "php"
-				detectedFramework = "PHP"
-				needsDB = true
-				if fileSet["artisan"] {
-					isLaravel = true
-					detectedFramework = "Laravel"
-					detectedPostCmd = laravelDefaultCmd
-				} else {
-					detectedPostCmd = "composer install --no-interaction --prefer-dist"
-				}
-				if fileSet["composer.json"] {
-					compStr := strings.ToLower(string(fetchRawFile("composer.json")))
-					if strings.Contains(compStr, "filament/filament") {
-						isFilament = true
-						isLaravel = true
-						detectedFramework = "Filament"
-					} else if strings.Contains(compStr, "laravel/framework") {
+				switch {
+				case fileSet["composer.json"] || fileSet["artisan"]:
+					detectedKind = "php"
+					detectedFramework = "PHP"
+					needsDB = true
+					if fileSet["artisan"] {
 						isLaravel = true
 						detectedFramework = "Laravel"
+						detectedPostCmd = laravelDefaultCmd
+					} else {
+						detectedPostCmd = "composer install --no-interaction --prefer-dist"
 					}
-				}
-			case fileSet["wp-config-sample.php"] || fileSet["wp-includes"]:
-				detectedKind = "php"
-				detectedFramework = "WordPress"
-				needsDB = true
-			case fileSet["go.mod"]:
-				detectedKind = "go"
-				detectedFramework = "Go"
-				detectedPostCmd = "Auto: go build + systemd service"
-			case fileSet["requirements.txt"] || fileSet["pyproject.toml"] || fileSet["manage.py"]:
-				detectedKind = "python"
-				detectedFramework = "Python"
-				if fileSet["manage.py"] {
-					detectedFramework = "Django"
+					if fileSet["composer.json"] {
+						compStr := strings.ToLower(string(fetchRawFile("composer.json")))
+						if strings.Contains(compStr, "filament/filament") {
+							isFilament = true
+							isLaravel = true
+							detectedFramework = "Filament"
+						} else if strings.Contains(compStr, "laravel/framework") {
+							isLaravel = true
+							detectedFramework = "Laravel"
+						}
+					}
+				case fileSet["wp-config-sample.php"] || fileSet["wp-includes"]:
+					detectedKind = "php"
+					detectedFramework = "WordPress"
 					needsDB = true
-				}
-				detectedPostCmd = "Auto: .venv pip install + Uvicorn/Gunicorn systemd"
-			case fileSet["package.json"] || fileSet["ecosystem.config.cjs"] || fileSet["ecosystem.config.js"]:
-				if fileSet["drizzle.config.ts"] || fileSet["drizzle.config.js"] || fileSet["prisma"] {
-					needsDB = true
-				}
-				if fileSet["package.json"] {
-					rawPkg := fetchRawFile("package.json")
-					fw, spa, _, _, _, _, hasPrisma, hasDrizzle := inspectPackageJSON(rawPkg)
-					detectedFramework = fw
-					isStaticSPA = spa
-					if hasPrisma || hasDrizzle {
+				case fileSet["go.mod"]:
+					detectedKind = "go"
+					detectedFramework = "Go"
+					detectedPostCmd = "Auto: go build + systemd service"
+				case fileSet["requirements.txt"] || fileSet["pyproject.toml"] || fileSet["manage.py"]:
+					detectedKind = "python"
+					detectedFramework = "Python"
+					if fileSet["manage.py"] {
+						detectedFramework = "Django"
 						needsDB = true
 					}
-				}
-				if isStaticSPA {
-					detectedKind = "static"
-					detectedPostCmd = fmt.Sprintf("Auto: %s install && %s run build → Nginx Static SPA", packageManager, packageManager)
-				} else {
-					detectedKind = "node"
-					if detectedFramework == "" {
-						detectedFramework = "Node.js"
+					detectedPostCmd = "Auto: .venv pip install + Uvicorn/Gunicorn systemd"
+				case fileSet["package.json"] || fileSet["ecosystem.config.cjs"] || fileSet["ecosystem.config.js"]:
+					if fileSet["drizzle.config.ts"] || fileSet["drizzle.config.js"] || fileSet["prisma"] {
+						needsDB = true
 					}
-					detectedPostCmd = fmt.Sprintf("Auto: %s install && build + PM2 startOrReload", packageManager)
+					if fileSet["package.json"] {
+						rawPkg := fetchRawFile("package.json")
+						fw, spa, _, _, _, _, hasPrisma, hasDrizzle := inspectPackageJSON(rawPkg)
+						detectedFramework = fw
+						isStaticSPA = spa
+						if hasPrisma || hasDrizzle {
+							needsDB = true
+						}
+					}
+					if isStaticSPA {
+						detectedKind = "static"
+						detectedPostCmd = fmt.Sprintf("Auto: %s install && %s run build → Nginx Static SPA", packageManager, packageManager)
+					} else {
+						detectedKind = "node"
+						if detectedFramework == "" {
+							detectedFramework = "Node.js"
+						}
+						detectedPostCmd = fmt.Sprintf("Auto: %s install && build + PM2 startOrReload", packageManager)
+					}
 				}
 			}
 		}

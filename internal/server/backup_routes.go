@@ -452,6 +452,7 @@ func uploadFileToS3(ctx context.Context, cfg *store.BackupConfig, objectKey, fil
 	}
 	defer fBody.Close()
 
+	// #nosec G704 -- unggahan arsip ke S3/R2/MinIO divalidasi buildS3ObjectURL dan memakai klien anti-SSRF
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, fBody)
 	if err != nil {
 		return "", err
@@ -462,6 +463,7 @@ func uploadFileToS3(ctx context.Context, cfg *store.BackupConfig, objectKey, fil
 
 	// Gunakan klien anti-SSRF (blokir metadata/link-local & nonaktifkan pengalihan otomatis agar kredensial/arsip tidak bocor)
 	client := newSSRFSafeClient(8*time.Minute, false, false)
+	// #nosec G704 -- klien anti-SSRF menolak alamat metadata/link-local serta pengalihan otomatis
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("koneksi ke S3 gagal: %w", err)

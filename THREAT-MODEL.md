@@ -72,6 +72,7 @@ FikPanel adalah panel kontrol server Linux ringan berbasis Go (`cmd/fikpanel`, `
 - invariants:
   - I7 Webhook Git memverifikasi `{id}`, `{secret}` serta signature/token sebelum menjalankan pull/deploy. Enforced: `internal/server/server.go` `registerRoutes`.
   - I13 Setiap situs terisolasi berjalan sebagai pengguna Unix khusus (`fik_<slug>_<hash6>`) dan pool PHP-FPM `pm = ondemand` terpisah (fail-closed pada `Manager.Apply`); seluruh subproses situs menyaring environment daemon root melalui `sanitizeSiteExecEnv` dengan `Groups: []uint32{}`; penulisan root ke direktori situs (`.env`, `fikpanel-deploy.log`) menggunakan `writeFileAtomicNoSymlink`; serta prefiks direktori sistem/data panel ditolak pada `ValidateRootPath`/`IsSharedSystemRoot`/`ApplySitePermissions`. Enforced: `internal/sites/isolation.go`, `internal/sites/validate.go`, `internal/sites/manager.go`, `internal/server/site_exec_unix.go`, `internal/server/site_sec_helpers.go`.
+  - I18 Endpoint proxy GitHub (`/api/sites/git/avatar`, `/api/sites/git/branches`), smoke test pasca-deploy, probe TCP upstream, dan probe socket PHP-FPM menerapkan allowlist host/slug ketat, klien `newSSRFSafeClient`, pemblokiran IP metadata/link-local, sanitasi MIME raster avatar, serta validasi token versi PHP numerik di `/run/php`. Enforced: `internal/server/sites_builder_routes.go`, `internal/server/sites_runtime_engine.go`, `internal/server/sites_health_backup.go`.
 - sinks: penulisan vhost Nginx & `nginx -t`/reload, `git clone/fetch`, `composer`/`npm`/`go build`, unit systemd, eksekusi skrip cron.
 
 ### S5 File Manager, Databases, Credentials Scanner & Backups/S3
@@ -89,6 +90,7 @@ FikPanel adalah panel kontrol server Linux ringan berbasis Go (`cmd/fikpanel`, `
 - invariants:
   - I9 Instalasi paket App Store memvalidasi nama paket terhadap regex Debian ketat sebelum `apt-get`. Enforced: `internal/appstore/**`.
   - I14 Seluruh permintaan HTTP updater (`releases.atom`, REST API, unduhan arsip rilis) menerapkan allowlist domain GitHub HTTPS maksimum 5 redirect serta mencabut header `Authorization` pada redirect lintas origin. Enforced: `internal/updater/release.go` `applyReleaseRedirectPolicy`.
+  - I19 Proxy tile peta WAF, lookup GeoIP publik, dan probe Uptime (HTTP maupun TCP) memvalidasi rentang koordinat/IP secara ketat, memblokir IP metadata/link-local/CGNAT, serta menonaktifkan redirect otomatis. Enforced: `internal/server/waf_routes.go`, `internal/waf/telemetry.go`, `internal/server/uptime_routes.go`.
 - sinks: `ufw`/`iptables`/`sysctl`/`apt-get`, request HTTP keluar (Uptime/Webhook/Cloudflare/AI/Updater), penggantian biner self-update, parsing log tak tepercaya.
 
 ### S7 Frontend SPA & Client-Side Boundaries

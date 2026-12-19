@@ -14,10 +14,10 @@ import (
 )
 
 var (
-	// Cache memori lokal untuk tile peta CartoDB Dark Matter
+	// Cache memori lokal untuk tile peta beserta klien HTTP anti-SSRF tanpa redirect
 	wafTileCache   = make(map[string][]byte)
 	wafTileCacheMu sync.RWMutex
-	wafTileClient  = &http.Client{Timeout: 6 * time.Second}
+	wafTileClient  = newSSRFSafeClient(6*time.Second, true, false)
 )
 
 // handleGetWAFOverview mengembalikan ringkasan statistik WAF, top IP serangan, dan peta
@@ -336,6 +336,11 @@ func (s *Server) handleWAFMapTile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"parameter koordinat tile tidak valid"}`, http.StatusBadRequest)
 		return
 	}
+	maxTile := 1 << zNum
+	if xNum >= maxTile || yNum >= maxTile {
+		http.Error(w, `{"error":"parameter koordinat tile di luar batas peta"}`, http.StatusBadRequest)
+		return
+	}
 
 	cacheKey := fmt.Sprintf("%d/%d/%d", zNum, xNum, yNum)
 	// 1. Cek cache memori lokal terlebih dahulu
@@ -352,9 +357,10 @@ func (s *Server) handleWAFMapTile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Upstream Esri World Dark Gray Base (bebas API key, tanpa watermark)
-	// Catatan: Format ArcGIS tile adalah /tile/{level}/{row}/{column} -> {z}/{y}/{x}
-	upstreamURL := fmt.Sprintf("https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/%s/%s/%s", z, y, x)
+	// Catatan: Format ArcGIS tile adalah /tile/{level}/{row}/{column} -> {z}/{y}/{x} memakai integer tervalidasi
+	upstreamURL := fmt.Sprintf("https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/%d/%d/%d", zNum, yNum, xNum)
 
+	// #nosec G704 -- host tetap services.arcgisonline.com dengan koordinat integer tervalidasi & klien anti-SSRF
 	req, err := http.NewRequestWithContext(r.Context(), "GET", upstreamURL, nil)
 	if err != nil {
 		http.Error(w, `{"error":"gagal membuat request tile upstream"}`, http.StatusInternalServerError)
@@ -362,13 +368,20 @@ func (s *Server) handleWAFMapTile(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; FikPanel/"+s.Version()+"; +https://fikpanel.net)")
 
+	// #nosec G704 -- wafTileClient memakai newSSRFSafeClient tanpa redirect ke host tetap Esri
 	resp, err := wafTileClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			_ = resp.Body.Close()
+			resp = nil
+		}
 		// Fallback ke OpenStreetMap bila Esri mengalami kendala
-		osmURL := fmt.Sprintf("https://tile.openstreetmap.org/%s/%s/%s.png", z, x, y)
+		osmURL := fmt.Sprintf("https://tile.openstreetmap.org/%d/%d/%d.png", zNum, xNum, yNum)
+		// #nosec G704 -- host tetap tile.openstreetmap.org dengan koordinat integer tervalidasi & klien anti-SSRF
 		fallbackReq, _ := http.NewRequestWithContext(r.Context(), "GET", osmURL, nil)
 		if fallbackReq != nil {
 			fallbackReq.Header.Set("User-Agent", "FikPanel-WAF/"+s.Version()+" (Admin panel map proxy)")
+			// #nosec G704 -- wafTileClient memakai newSSRFSafeClient tanpa redirect ke host tetap OSM
 			resp, err = wafTileClient.Do(fallbackReq)
 		}
 	}

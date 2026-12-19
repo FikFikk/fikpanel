@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,19 +57,65 @@ func isLocalUpstreamHost(host string) bool {
 	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
 }
 
-// dialUpstreamTCP mencoba membuka koneksi TCP singkat ke upstream dengan fallback IPv4/IPv6 untuk localhost
-func dialUpstreamTCP(host, port string, timeout time.Duration) bool {
-	if host == "" || port == "" {
+// isValidPHPVersionToken memastikan versi PHP hanya berisi digit dan maksimal satu titik (misal 8.3) agar bebas path traversal
+func isValidPHPVersionToken(ver string) bool {
+	if len(ver) == 0 || len(ver) > 8 || ver[0] == '.' || ver[len(ver)-1] == '.' {
 		return false
 	}
-	candidates := []string{net.JoinHostPort(host, port)}
+	dotCount := 0
+	for i := 0; i < len(ver); i++ {
+		c := ver[i]
+		if c == '.' {
+			dotCount++
+			if dotCount > 1 {
+				return false
+			}
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// dialUpstreamTCP mencoba membuka koneksi TCP singkat ke upstream dengan pemblokiran IP metadata/link-local
+func dialUpstreamTCP(host, port string, timeout time.Duration) bool {
+	portNum, err := strconv.Atoi(strings.TrimSpace(port))
+	if host == "" || err != nil || portNum < 1 || portNum > 65535 {
+		return false
+	}
+	safePort := strconv.Itoa(portNum)
+
+	var targetIPs []net.IP
 	if strings.EqualFold(host, "localhost") {
 		// Uji 127.0.0.1 lebih dahulu lalu [::1] agar tidak gagal saat layanan hanya listen pada salah satu protokol
-		candidates = []string{net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("::1", port)}
+		targetIPs = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	} else if parsed := net.ParseIP(host); parsed != nil {
+		if isMetadataOrLinkLocalIP(parsed) {
+			return false
+		}
+		targetIPs = []net.IP{parsed}
+	} else {
+		resolveCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		ips, lookupErr := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+		cancel()
+		if lookupErr != nil || len(ips) == 0 {
+			return false
+		}
+		for _, ipAddr := range ips {
+			if isMetadataOrLinkLocalIP(ipAddr.IP) {
+				return false
+			}
+			targetIPs = append(targetIPs, ipAddr.IP)
+		}
 	}
-	for _, addr := range candidates {
-		conn, err := net.DialTimeout("tcp", addr, timeout)
-		if err == nil {
+
+	for _, ip := range targetIPs {
+		addr := net.JoinHostPort(ip.String(), safePort)
+		// #nosec G704 -- probe TCP upstream situs telah memvalidasi port dan memblokir alamat metadata/link-local
+		conn, dialErr := net.DialTimeout("tcp", addr, timeout)
+		if dialErr == nil {
 			_ = conn.Close()
 			return true
 		}
@@ -81,6 +128,9 @@ func probePHPFPMUnixSocket(phpVersion string, timeout time.Duration) (ok bool, l
 	ver := strings.TrimSpace(phpVersion)
 	var candidates []string
 	if ver != "" {
+		if !isValidPHPVersionToken(ver) {
+			return false, ""
+		}
 		candidates = append(candidates, fmt.Sprintf("/run/php/php%s-fpm.sock", ver))
 		label = ver
 	} else {
@@ -90,11 +140,16 @@ func probePHPFPMUnixSocket(phpVersion string, timeout time.Duration) (ok bool, l
 		}
 	}
 	for _, sock := range candidates {
-		conn, err := net.DialTimeout("unix", sock, timeout)
+		cleanSock := filepath.Clean(sock)
+		if filepath.Dir(cleanSock) != "/run/php" {
+			continue
+		}
+		// #nosec G704 -- path socket Unix PHP-FPM dibatasi ketat pada direktori /run/php dengan token versi tervalidasi
+		conn, err := net.DialTimeout("unix", cleanSock, timeout)
 		if err == nil {
 			_ = conn.Close()
 			if label == "" {
-				base := filepath.Base(sock)
+				base := filepath.Base(cleanSock)
 				label = strings.TrimSuffix(strings.TrimPrefix(base, "php"), "-fpm.sock")
 			}
 			return true, label

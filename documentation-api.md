@@ -2817,12 +2817,12 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Field             | Detail                                                                                                                                                                                                       |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Method + Endpoint | `GET /api/waf/tiles/{z}/{x}/{y}`                                                                                                                                                                             |
-| Auth Required     | No (Public proxy tile cache)                                                                                                                                                                                 |
+| Auth Required     | Yes (Cookie `panel_session`)                                                                                                                                                                                 |
 | Headers           | Tidak ada                                                                                                                                                                                                    |
 | Query Params      | Tidak ada                                                                                                                                                                                                    |
 | Request Body      | Tidak ada                                                                                                                                                                                                    |
-| Response          | HTTP 200 `image/png` / `image/jpeg` data biner tile peta                                                                                                                                                     |
-| Notes             | Proxy dan in-memory LRU cache tile peta dunia gelap (Esri World Dark Gray Base dengan fallback OSM). Memungkinkan pemuatan peta secara instan, bebas API key, dan mematuhi Content Security Policy `'self'`. |
+| Response          | HTTP 200 `image/png` / `image/jpeg` data biner tile peta; HTTP 400 bila koordinat di luar batas Web Mercator (`0 <= z <= 20`, `0 <= x,y < 2^z`)                                                              |
+| Notes             | Proxy dan in-memory LRU cache tile peta dunia gelap (Esri World Dark Gray Base dengan fallback OSM) memakai koordinat integer tervalidasi dan klien anti-SSRF tanpa redirect. Mematuhi Content Security Policy `'self'`. |
 
 ### 1.18 Penjadwal Tugas (Cron Jobs)
 
@@ -2991,8 +2991,8 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Headers           | Tidak ada                                                                                                                                |
 | Query Params      | `u` (string, opsional, username GitHub)                                                                                                  |
 | Request Body      | Tidak ada                                                                                                                                |
-| Response          | HTTP 200 `image/png` / `image/jpeg` (data biner foto profil GitHub dengan `Cache-Control: public, max-age=3600`)                         |
-| Notes             | Mem-proxy foto profil GitHub melalui origin server panel sendiri (`'self'`) agar tidak diblokir oleh `Content-Security-Policy` peramban. |
+| Response          | HTTP 200 `image/png` / `image/jpeg` / `image/webp` / `image/gif` (dengan `X-Content-Type-Options: nosniff`, `Cache-Control: public, max-age=3600`); HTTP 404 bila username/URL tidak valid |
+| Notes             | Mem-proxy foto profil GitHub melalui origin server panel sendiri (`'self'`) dengan allowlist host HTTPS GitHub (`github.com` / `*.githubusercontent.com`), klien anti-SSRF, dan sanitasi MIME raster-only (menolak SVG/HTML). |
 
 | Field             | Detail                                                                                                                                |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3051,8 +3051,8 @@ Semua endpoint: Auth Required = Yes (Cookie `panel_session`); mutasi wajib menye
 | Headers           | Tidak ada                                                        |
 | Query Params      | `repo` (string, wajib, format `owner/repo`)                      |
 | Request Body      | Tidak ada                                                        |
-| Response          | HTTP 200 `{"branches": ["main", "develop", "production"]}`       |
-| Notes             | Mengambil daftar seluruh branch dari repositori GitHub terpilih. |
+| Response          | HTTP 200 `{"branches": ["main", "develop", "production"]}`; HTTP 400 bila slug `repo` tidak valid                                |
+| Notes             | Mengambil daftar branch & deteksi manifest root (`composer.json`/`package.json`) dengan validasi ketat slug `owner/name` (anti traversal/query) dan klien anti-SSRF tanpa redirect agar token Bearer GitHub tidak bocor. |
 
 | Field             | Detail                                                                                                                    |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------- |

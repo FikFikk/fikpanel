@@ -42,7 +42,13 @@ type ThreatAssessment struct {
 var (
 	geoCacheMutex sync.RWMutex
 	geoCache      = make(map[string]*GeoLocation)
-	httpClient    = &http.Client{Timeout: 3 * time.Second}
+	httpClient = &http.Client{
+		Timeout: 3 * time.Second,
+		// Tolak pengalihan otomatis agar lookup GeoIP tidak dapat dialihkan ke host internal
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	geoQueue      = make(chan string, 256)
 	geoWorkerOnce sync.Once
 )
@@ -184,9 +190,17 @@ func ResolveGeoLocation(ip string) *GeoLocation {
 	}
 }
 
-// lookupOnlineGeoIP melakukan request HTTP ke endpoint GeoIP publik
+// lookupOnlineGeoIP melakukan request HTTP ke endpoint GeoIP publik untuk alamat IP publik tervalidasi
 func lookupOnlineGeoIP(ip string) *GeoLocation {
-	resp, err := httpClient.Get("http://ip-api.com/json/" + url.PathEscape(ip) + "?fields=status,country,countryCode,regionName,city,lat,lon,isp,org")
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil || parsed.IsLoopback() || parsed.IsPrivate() || parsed.IsLinkLocalUnicast() || parsed.IsLinkLocalMulticast() || parsed.IsUnspecified() || parsed.IsMulticast() {
+		return nil
+	}
+	if ip4 := parsed.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return nil
+	}
+	// #nosec G704 -- host tetap ip-api.com dengan parameter IP publik tervalidasi net.ParseIP dan redirect diblokir
+	resp, err := httpClient.Get("http://ip-api.com/json/" + url.PathEscape(parsed.String()) + "?fields=status,country,countryCode,regionName,city,lat,lon,isp,org")
 	if err != nil {
 		return nil
 	}

@@ -1427,6 +1427,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Gunakan klien HTTP anti-SSRF yang memblokir metadata cloud (169.254.169.254/fe80::) dan redirect ke host privat
 	client := newSSRFSafeClient(8*time.Second, false, false)
+	// #nosec G704 -- pengujian webhook menggunakan newSSRFSafeClient yang memblokir metadata/link-local & redirect
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("URL webhook tidak valid: %v", err)})
@@ -1436,6 +1437,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("User-Agent", "FikPanel-Webhook/"+s.Version())
 
 	start := time.Now()
+	// #nosec G704 -- klien anti-SSRF memblokir IP metadata/link-local serta pengalihan otomatis
 	resp, err := client.Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
