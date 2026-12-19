@@ -26,7 +26,17 @@ func TestSanitizeBlocksXSSVectors(t *testing.T) {
 		{"svg script", `<svg><script>alert(1)</script></svg>`, []string{"<svg", "alert"}, nil},
 		{"style tag", `<style>body{background:url(https://evil.test)}</style><p>x</p>`, []string{"evil.test"}, []string{"<p>x</p>"}},
 		{"relative href", `<a href="/api/auth/logout">x</a>`, []string{"/api/auth"}, nil},
+		{"protocol relative href", `<a href="//evil.test/a">x</a>`, []string{"evil.test"}, nil},
+		{"entity javascript href", `<a href="javascript&#58;alert(1)">x</a>`, []string{"javascript", "alert(1)"}, nil},
+		{"tab entity javascript href", `<a href="java&#x09;script:alert(1)">x</a>`, []string{"script:", "alert(1)"}, nil},
+		{"noscript nested img", `<noscript><img src=x onerror=alert(1)></noscript>`, []string{"onerror", "alert(1)", "<img"}, nil},
+		{"blockquote cite", `<blockquote cite="/api/auth/logout">kutipan</blockquote>`, []string{"cite", "/api/auth"}, []string{"kutipan"}},
+		{"q cite", `<q cite="https://evil.test">kutipan</q>`, []string{"cite", "evil.test"}, []string{"kutipan"}},
+		{"usemap and id", `<img src="data:image/png;base64,iVBORw0KGgo=" usemap="#m" id="location">`, []string{"usemap", `id="location"`}, []string{"<img"}},
 		{"svg data uri", `<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">`, []string{"svg+xml"}, nil},
+		{"uppercase svg data uri", `<img src="DATA:IMAGE/SVG+XML;BASE64,PHN2Zz48L3N2Zz4=">`, []string{"SVG+XML", "svg+xml", "<img"}, nil},
+		{"invalid table attrs", `<table><tr><td colspan="abc" width="javascript:1" bgcolor="expression(1)">sel</td></tr></table>`, []string{"colspan", "javascript", "expression"}, []string{"sel"}},
+		{"valid table attrs", `<table><tr><td colspan="2" width="50%" bgcolor="#ffffff">sel</td></tr></table>`, nil, []string{`colspan="2"`, `width="50%"`, `bgcolor="#ffffff"`}},
 		{"link aman", `<a href="https://example.test/a">x</a>`, nil, []string{`href="https://example.test/a"`, "noopener", "noreferrer"}},
 	}
 	for _, c := range cases {
@@ -56,6 +66,54 @@ func TestSanitizeImages(t *testing.T) {
 	out, blocked = SanitizeHTML(SanitizeInput{HTML: `<img src="//t.example/p.gif">`, Mode: ImagesProxy, Proxy: proxy})
 	if !strings.Contains(out, `/api/mail/img?u=signed`) || blocked != 0 {
 		t.Fatalf("mode proxy salah: blocked=%d out=%s", blocked, out)
+	}
+
+	// Tolak URL dengan userinfo, Proxy == nil, serta nilai Inline yang tidak valid (SVG / URL remote)
+	for _, tc := range []struct {
+		name        string
+		in          SanitizeInput
+		wantBlocked int
+	}{
+		{
+			name:        "proxy userinfo https",
+			in:          SanitizeInput{HTML: `<img src="https://user:pass@evil.test/x.png">`, Mode: ImagesProxy, Proxy: proxy},
+			wantBlocked: 1,
+		},
+		{
+			name:        "proxy userinfo protocol-relative",
+			in:          SanitizeInput{HTML: `<img src="//user:pass@evil.test/x.png">`, Mode: ImagesProxy, Proxy: proxy},
+			wantBlocked: 1,
+		},
+		{
+			name:        "proxy nil callback",
+			in:          SanitizeInput{HTML: `<img src="https://evil.test/x.png">`, Mode: ImagesProxy, Proxy: nil},
+			wantBlocked: 1,
+		},
+		{
+			name:        "inline svg data uri",
+			in:          SanitizeInput{HTML: `<img src="cid:bad@x">`, Inline: map[string]string{"bad@x": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="}},
+			wantBlocked: 0,
+		},
+		{
+			name:        "inline remote url",
+			in:          SanitizeInput{HTML: `<img src="cid:remote@x">`, Inline: map[string]string{"remote@x": "https://evil.test/x.png"}},
+			wantBlocked: 0,
+		},
+		{
+			name:        "empty srcset and background not counted",
+			in:          SanitizeInput{HTML: `<img src="data:image/png;base64,iVBORw0KGgo=" srcset="   "><table background=""><tr><td>x</td></tr></table>`},
+			wantBlocked: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotBlocked := SanitizeHTML(tc.in)
+			if strings.Contains(got, "evil.test") || strings.Contains(got, "svg+xml") || strings.Contains(got, "/api/mail/img") {
+				t.Fatalf("output tidak boleh memuat resource terlarang: %s", got)
+			}
+			if gotBlocked != tc.wantBlocked {
+				t.Fatalf("blocked=%d, ingin %d (out=%s)", gotBlocked, tc.wantBlocked, got)
+			}
+		})
 	}
 }
 

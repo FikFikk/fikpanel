@@ -1,7 +1,9 @@
 package mail
 
 import (
+	"encoding/base64"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -18,11 +20,20 @@ type SanitizeInput struct {
 	Proxy  func(raw string) string
 }
 
-// Atribut yang dapat memuat resource remote selain src; dibuang total sebelum bluemonday
+// Atribut yang dapat memuat resource remote atau menyebabkan DOM clobbering; dibuang total sebelum bluemonday
 var droppedAttrs = map[string]bool{
 	"srcset": true, "background": true, "poster": true, "lowsrc": true, "dynsrc": true,
 	"ping": true, "formaction": true, "xlink:href": true, "action": true,
+	"cite": true, "usemap": true, "id": true,
 }
+
+var (
+	// Hanya izinkan data URI gambar raster base64 (menolak SVG dan format aktif lainnya)
+	rasterDataPrefixRe = regexp.MustCompile(`(?i)^image/(png|jpeg|gif|webp);base64,`)
+	colorAttrRe        = regexp.MustCompile(`^(?i)(#[0-9a-f]{3,6}|[a-z]{3,20})$`)
+	fontFaceRe         = regexp.MustCompile(`^[a-zA-Z0-9 ,'-]{1,80}$`)
+	fontSizeRe         = regexp.MustCompile(`^[+-]?[1-7]$`)
+)
 
 // Properti CSS inline yang diizinkan (tanpa background/background-image/position agar tidak ada url() & overlay)
 var mailCSSProps = []string{
@@ -40,12 +51,25 @@ var mailCSSProps = []string{
 var mailPolicy = sync.OnceValue(func() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
 	p.AllowElements("center", "font", "span", "div", "hr", "u", "s", "strike", "small", "big", "sub", "sup")
-	p.AllowAttrs("color", "face", "size").OnElements("font")
-	p.AllowAttrs("align", "valign", "width", "height", "bgcolor", "cellpadding", "cellspacing", "border", "colspan", "rowspan").
-		OnElements("table", "thead", "tbody", "tfoot", "tr", "td", "th", "div", "p", "img", "center", "hr")
+
+	// Batasi nilai atribut font dan tata letak dengan regex ketat agar tidak menimpa perlindungan UGCPolicy
+	layoutEls := []string{"table", "thead", "tbody", "tfoot", "tr", "td", "th", "div", "p", "img", "center", "hr"}
+	alignEls := []string{"table", "thead", "tbody", "tfoot", "tr", "td", "th", "div", "p", "center", "hr"}
+	tableEls := []string{"table", "thead", "tbody", "tfoot", "tr", "td", "th"}
+	p.AllowAttrs("color").Matching(colorAttrRe).OnElements("font")
+	p.AllowAttrs("face").Matching(fontFaceRe).OnElements("font")
+	p.AllowAttrs("size").Matching(fontSizeRe).OnElements("font")
+	p.AllowAttrs("align").Matching(bluemonday.CellAlign).OnElements(alignEls...)
+	p.AllowAttrs("valign").Matching(bluemonday.CellVerticalAlign).OnElements(tableEls...)
+	p.AllowAttrs("width", "height").Matching(bluemonday.NumberOrPercent).OnElements(layoutEls...)
+	p.AllowAttrs("bgcolor").Matching(colorAttrRe).OnElements(layoutEls...)
+	p.AllowAttrs("cellpadding", "cellspacing", "border", "colspan", "rowspan").
+		Matching(bluemonday.Integer).OnElements(tableEls...)
+
 	p.AllowStyles(mailCSSProps...).Globally()
-	p.AllowDataURIImages()
-	p.AllowRelativeURLs(true) // hanya untuk path proxy /api/mail/img; href relatif sudah dibuang di pre-pass
+	p.RequireParseableURLs(true)
+	p.AllowURLSchemeWithCustomPolicy("data", isSafeRasterDataURL)
+	p.AllowRelativeURLs(true) // hanya untuk path proxy /api/mail/img; href relatif & cite sudah dibuang di pre-pass
 	p.AllowURLSchemes("http", "https", "mailto")
 	p.RequireNoFollowOnLinks(true)
 	p.RequireNoReferrerOnLinks(true)
@@ -79,7 +103,7 @@ func rewriteResources(in SanitizeInput) (string, int) {
 			for _, a := range tok.Attr {
 				key := strings.ToLower(a.Key)
 				if droppedAttrs[key] {
-					if key == "srcset" || key == "background" {
+					if (key == "srcset" || key == "background") && strings.TrimSpace(a.Val) != "" {
 						blocked++
 					}
 					continue
@@ -124,13 +148,16 @@ func resolveImageSrc(raw string, in SanitizeInput) (string, bool, bool) {
 			cid = u
 		}
 		if d, ok := in.Inline[strings.ToLower(cid)]; ok {
-			return d, true, false
+			if norm, ok := normalizeRasterDataURI(d); ok {
+				return norm, true, false
+			}
 		}
 		return "", false, false
-	case strings.HasPrefix(lower, "data:image/svg"):
+	case strings.HasPrefix(lower, "data:"):
+		if norm, ok := normalizeRasterDataURI(v); ok {
+			return norm, true, false
+		}
 		return "", false, false
-	case strings.HasPrefix(lower, "data:image/"):
-		return v, true, false
 	case strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "//"):
 		if strings.HasPrefix(lower, "//") {
 			v = "https:" + v
@@ -143,6 +170,33 @@ func resolveImageSrc(raw string, in SanitizeInput) (string, bool, bool) {
 		return "", false, true
 	}
 	return "", false, false
+}
+
+// isSafeRasterDataURL memvalidasi *url.URL agar hanya menerima data URI gambar raster base64
+func isSafeRasterDataURL(u *url.URL) bool {
+	if u == nil || strings.ToLower(u.Scheme) != "data" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	loc := rasterDataPrefixRe.FindStringIndex(u.Opaque)
+	if loc == nil {
+		return false
+	}
+	payload := u.Opaque[loc[1]:]
+	if payload == "" {
+		return false
+	}
+	_, err := base64.StdEncoding.DecodeString(payload)
+	return err == nil
+}
+
+// normalizeRasterDataURI memvalidasi dan menormalkan prefix data URI gambar raster ke huruf kecil
+func normalizeRasterDataURI(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !isSafeRasterDataURL(u) {
+		return "", false
+	}
+	loc := rasterDataPrefixRe.FindStringIndex(u.Opaque)
+	return "data:" + strings.ToLower(u.Opaque[:loc[1]]) + u.Opaque[loc[1]:], true
 }
 
 // isAllowedLink hanya menerima tautan absolut http/https atau mailto
