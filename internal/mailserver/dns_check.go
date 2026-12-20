@@ -368,28 +368,57 @@ func findSPFRecords(txtRecords []string) []string {
 	return matches
 }
 
-// CountSPFLookupsLive menghitung total lookup DNS SPF secara rekursif mengikuti include dan redirect.
-// Perhitungan dihentikan pada batas maxSPFLookupCap serta dilengkapi deteksi siklus untuk mencegah DoS.
-func CountSPFLookupsLive(ctx context.Context, resolver DNSResolver, domain string) (spfRecord string, lookups int, err error) {
+// spfTraversalResult menyimpan record SPF puncak, seluruh record hasil include/redirect, dan record terminal redirect.
+type spfTraversalResult struct {
+	apexRecord     string
+	terminalRecord string
+	allRecords     []string
+	lookups        int
+}
+
+// hasAllMechanism memeriksa apakah satu record SPF memuat mekanisme 'all' dengan atau tanpa qualifier.
+func hasAllMechanism(record string) bool {
+	for _, field := range strings.Fields(record) {
+		tok := strings.ToLower(field)
+		if len(tok) == 4 && (tok[0] == '+' || tok[0] == '-' || tok[0] == '~' || tok[0] == '?') {
+			tok = tok[1:]
+		}
+		if tok == "all" {
+			return true
+		}
+	}
+	return false
+}
+
+// inspectSPFLive menelusuri seluruh pohon include/redirect SPF dan mengembalikan ringkasan record serta total lookup.
+func inspectSPFLive(ctx context.Context, resolver DNSResolver, domain string) (spfTraversalResult, error) {
+	var result spfTraversalResult
 	if resolver == nil {
-		return "", 0, errors.New("resolver DNS tidak boleh nil")
+		return result, errors.New("resolver DNS tidak boleh nil")
 	}
 
 	root := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	if root == "" {
-		return "", 0, errors.New("domain SPF tidak boleh kosong")
+		return result, errors.New("domain SPF tidak boleh kosong")
 	}
 
 	inStack := make(map[string]struct{}, 8)
 	cycleFound := ""
-	spfRecord, err = walkSPFLookups(ctx, resolver, root, &lookups, inStack, 0, &cycleFound)
+	err := walkSPFLookups(ctx, resolver, root, &result, inStack, 0, true, &cycleFound)
 	if err != nil {
-		return spfRecord, lookups, err
+		return result, err
 	}
 	if cycleFound != "" {
-		return spfRecord, lookups, fmt.Errorf("%w pada domain %s", errSPFCycle, cycleFound)
+		return result, fmt.Errorf("%w pada domain %s", errSPFCycle, cycleFound)
 	}
-	return spfRecord, lookups, nil
+	return result, nil
+}
+
+// CountSPFLookupsLive menghitung total lookup DNS SPF secara rekursif mengikuti include dan redirect.
+// Perhitungan dihentikan pada batas maxSPFLookupCap serta dilengkapi deteksi siklus untuk mencegah DoS.
+func CountSPFLookupsLive(ctx context.Context, resolver DNSResolver, domain string) (spfRecord string, lookups int, err error) {
+	result, err := inspectSPFLive(ctx, resolver, domain)
+	return result.apexRecord, result.lookups, err
 }
 
 // walkSPFLookups menelusuri pohon include/redirect SPF dengan deteksi siklus aktif dan batas jumlah lookup.
@@ -397,44 +426,59 @@ func walkSPFLookups(
 	ctx context.Context,
 	resolver DNSResolver,
 	domain string,
-	total *int,
+	result *spfTraversalResult,
 	inStack map[string]struct{},
 	depth int,
+	isRedirectChain bool,
 	cycleFound *string,
-) (string, error) {
-	if depth > maxSPFDepth || *total >= maxSPFLookupCap {
-		return "", nil
+) error {
+	if depth > maxSPFDepth || result.lookups >= maxSPFLookupCap {
+		return nil
 	}
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return ctx.Err()
 	}
 
 	if _, active := inStack[domain]; active {
 		if *cycleFound == "" {
 			*cycleFound = domain
 		}
-		return "", nil
+		return nil
 	}
 
 	txts, err := resolver.LookupTXT(ctx, domain)
 	if err != nil {
-		return "", fmt.Errorf("gagal membaca record TXT SPF untuk %s: %w", domain, err)
+		return fmt.Errorf("gagal membaca record TXT SPF untuk %s: %w", domain, err)
 	}
 
 	matches := findSPFRecords(txts)
 	if len(matches) == 0 {
-		return "", fmt.Errorf("%w pada %s", errSPFNotFound, domain)
+		return fmt.Errorf("%w pada %s", errSPFNotFound, domain)
 	}
 	if len(matches) > 1 {
-		return matches[0], fmt.Errorf("%w pada %s", errMultipleSPF, domain)
+		if depth == 0 {
+			result.apexRecord = matches[0]
+			result.terminalRecord = matches[0]
+		}
+		return fmt.Errorf("%w pada %s", errMultipleSPF, domain)
 	}
 
 	record := matches[0]
+	if depth == 0 {
+		result.apexRecord = record
+		result.terminalRecord = record
+	} else if isRedirectChain {
+		result.terminalRecord = record
+	}
+	result.allRecords = append(result.allRecords, record)
+
 	inStack[domain] = struct{}{}
 	defer delete(inStack, domain)
 
+	recordHasAll := hasAllMechanism(record)
+
 	for _, field := range strings.Fields(record) {
-		if *total >= maxSPFLookupCap {
+		if result.lookups >= maxSPFLookupCap {
 			break
 		}
 
@@ -454,9 +498,9 @@ func walkSPFLookups(
 
 		switch {
 		case strings.HasPrefix(tok, "include:"):
-			*total++
+			result.lookups++
 			target := strings.TrimSuffix(strings.TrimPrefix(tok, "include:"), ".")
-			if *total >= maxSPFLookupCap || target == "" || strings.Contains(target, "%") {
+			if result.lookups >= maxSPFLookupCap || target == "" || strings.Contains(target, "%") {
 				continue
 			}
 			if _, active := inStack[target]; active {
@@ -465,14 +509,14 @@ func walkSPFLookups(
 				}
 				continue
 			}
-			if _, err := walkSPFLookups(ctx, resolver, target, total, inStack, depth+1, cycleFound); err != nil {
-				return record, err
+			if err := walkSPFLookups(ctx, resolver, target, result, inStack, depth+1, false, cycleFound); err != nil {
+				return err
 			}
 
 		case strings.HasPrefix(tok, "redirect="):
-			*total++
+			result.lookups++
 			target := strings.TrimSuffix(strings.TrimPrefix(tok, "redirect="), ".")
-			if *total >= maxSPFLookupCap || target == "" || strings.Contains(target, "%") {
+			if result.lookups >= maxSPFLookupCap || target == "" || strings.Contains(target, "%") {
 				continue
 			}
 			if _, active := inStack[target]; active {
@@ -481,19 +525,31 @@ func walkSPFLookups(
 				}
 				continue
 			}
-			if _, err := walkSPFLookups(ctx, resolver, target, total, inStack, depth+1, cycleFound); err != nil {
-				return record, err
+			// Sesuai RFC 7208 §6.1, modifier redirect hanya menentukan kebijakan terminal bila record ini tidak memiliki 'all'
+			followAsRedirect := isRedirectChain && !recordHasAll
+			if err := walkSPFLookups(ctx, resolver, target, result, inStack, depth+1, followAsRedirect, cycleFound); err != nil {
+				return err
 			}
 
 		case tok == "a", strings.HasPrefix(tok, "a:"), strings.HasPrefix(tok, "a/"),
 			tok == "mx", strings.HasPrefix(tok, "mx:"), strings.HasPrefix(tok, "mx/"),
 			tok == "ptr", strings.HasPrefix(tok, "ptr:"),
 			strings.HasPrefix(tok, "exists:"):
-			*total++
+			result.lookups++
 		}
 	}
 
-	return record, nil
+	return nil
+}
+
+// anySPFRecordCoversServer memeriksa cakupan server di seluruh record SPF yang dilalui rantai include/redirect.
+func anySPFRecordCoversServer(records []string, serverIP string) bool {
+	for _, rec := range records {
+		if spfCoversServer(rec, serverIP) {
+			return true
+		}
+	}
+	return false
 }
 
 // spfCoversServer memeriksa apakah record SPF mengizinkan server lewat mekanisme IP, mx, atau a.
@@ -556,13 +612,26 @@ func compactWhitespace(s string) string {
 	return strings.Join(strings.Fields(s), "")
 }
 
+// isDKIMTagRecord mendeteksi format record tag=value DKIM tanpa terkecoh padding '=' pada kunci Base64 mentah.
+func isDKIMTagRecord(trimmed string) bool {
+	if strings.Contains(trimmed, ";") {
+		return true
+	}
+	for _, field := range strings.Fields(strings.ToLower(trimmed)) {
+		if strings.HasPrefix(field, "v=") || strings.HasPrefix(field, "k=") || strings.HasPrefix(field, "p=") {
+			return true
+		}
+	}
+	return false
+}
+
 // extractExpectedDKIMKey menerima nilai kunci publik mentah maupun record DKIM penuh dan menormalkannya.
 func extractExpectedDKIMKey(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	if strings.Contains(trimmed, "=") {
+	if isDKIMTagRecord(trimmed) {
 		tags := parseTagValueRecord(trimmed)
 		return compactWhitespace(tags["p"])
 	}
@@ -919,13 +988,13 @@ func checkSPF(ctx context.Context, resolver DNSResolver, domain, serverIP string
 		MaxPoints: maxPts,
 	}
 
-	spfRec, lookups, err := CountSPFLookupsLive(ctx, resolver, domain)
-	item.Observed = spfRec
-	res := checkSlotResult{spfLookups: lookups}
+	spfResult, err := inspectSPFLive(ctx, resolver, domain)
+	item.Observed = spfResult.apexRecord
+	res := checkSlotResult{spfLookups: spfResult.lookups}
 
 	if err != nil {
 		item.Status = "fail"
-		item.Detail = fmt.Sprintf("Pemeriksaan SPF gagal (%d lookup): %v", lookups, err)
+		item.Detail = fmt.Sprintf("Pemeriksaan SPF gagal (%d lookup): %v", spfResult.lookups, err)
 		res.item = item
 		switch {
 		case errors.Is(err, errMultipleSPF):
@@ -940,15 +1009,19 @@ func checkSPF(ctx context.Context, resolver DNSResolver, domain, serverIP string
 		return res
 	}
 
-	if lookups > maxSPFLookupsRFC {
+	if spfResult.lookups > maxSPFLookupsRFC {
 		item.Status = "fail"
-		item.Detail = fmt.Sprintf("Jumlah lookup DNS SPF rekursif (%d) melebihi batas maksimum RFC 7208 (%d)", lookups, maxSPFLookupsRFC)
+		item.Detail = fmt.Sprintf("Jumlah lookup DNS SPF rekursif (%d) melebihi batas maksimum RFC 7208 (%d)", spfResult.lookups, maxSPFLookupsRFC)
 		res.item = item
 		res.suggestions = []string{fmt.Sprintf("Kurangi mekanisme include/redirect SPF pada %s hingga total lookup DNS tidak lebih dari %d.", domain, maxSPFLookupsRFC)}
 		return res
 	}
 
-	fields := strings.Fields(spfRec)
+	terminalRec := spfResult.terminalRecord
+	if terminalRec == "" {
+		terminalRec = spfResult.apexRecord
+	}
+	fields := strings.Fields(terminalRec)
 	lastTok := ""
 	if len(fields) > 0 {
 		lastTok = strings.ToLower(fields[len(fields)-1])
@@ -961,7 +1034,7 @@ func checkSPF(ctx context.Context, resolver DNSResolver, domain, serverIP string
 		return res
 	}
 
-	if !spfCoversServer(spfRec, serverIP) {
+	if !anySPFRecordCoversServer(spfResult.allRecords, serverIP) {
 		item.Status = "fail"
 		item.Detail = "Record SPF tidak menyertakan IP server, mekanisme mx, maupun a"
 		res.item = item
@@ -975,7 +1048,7 @@ func checkSPF(ctx context.Context, resolver DNSResolver, domain, serverIP string
 
 	item.Status = "pass"
 	item.Points = maxPts
-	item.Detail = fmt.Sprintf("SPF valid dengan %d/%d lookup DNS rekursif dan kebijakan %s", lookups, maxSPFLookupsRFC, lastTok)
+	item.Detail = fmt.Sprintf("SPF valid dengan %d/%d lookup DNS rekursif dan kebijakan %s", spfResult.lookups, maxSPFLookupsRFC, lastTok)
 	res.item = item
 	return res
 }
@@ -1047,13 +1120,23 @@ func checkDKIM(ctx context.Context, resolver DNSResolver, domain, selector, expe
 		}
 	}
 
-	expectedPub := extractExpectedDKIMKey(expectedRaw)
-	if expectedPub != "" && observedPub != expectedPub {
-		item.Status = "fail"
-		item.Detail = fmt.Sprintf("Kunci publik DKIM pada %s tidak cocok dengan kunci aktif di server", dkimHost)
-		return checkSlotResult{
-			item:        item,
-			suggestions: []string{fmt.Sprintf("Salin ulang kunci publik DKIM terbaru dari FikPanel ke record TXT %s.", dkimHost)},
+	if strings.TrimSpace(expectedRaw) != "" {
+		expectedPub := extractExpectedDKIMKey(expectedRaw)
+		if expectedPub == "" {
+			item.Status = "fail"
+			item.Detail = "Format kunci publik DKIM yang diharapkan tidak valid atau tidak memuat tag p= yang terisi"
+			return checkSlotResult{
+				item:        item,
+				suggestions: []string{"Periksa konfigurasi kunci publik DKIM pada panel agar berisi nilai Base64 atau record v=DKIM1 dengan tag p= yang lengkap."},
+			}
+		}
+		if observedPub != expectedPub {
+			item.Status = "fail"
+			item.Detail = fmt.Sprintf("Kunci publik DKIM pada %s tidak cocok dengan kunci aktif di server", dkimHost)
+			return checkSlotResult{
+				item:        item,
+				suggestions: []string{fmt.Sprintf("Salin ulang kunci publik DKIM terbaru dari FikPanel ke record TXT %s.", dkimHost)},
+			}
 		}
 	}
 

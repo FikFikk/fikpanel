@@ -265,6 +265,36 @@ func TestHealthCheckRecursiveSPFAndCycle(t *testing.T) {
 			t.Fatalf("multiple SPF seharusnya fail, dapat %q", spf.Status)
 		}
 	})
+
+	t.Run("delegasi include mencakup IP server", func(t *testing.T) {
+		res, opts := buildPerfectFixture()
+		res.txtRecords["example.com"] = []string{"v=spf1 include:_spf.example.com -all"}
+		res.txtRecords["_spf.example.com"] = []string{"v=spf1 ip4:" + opts.ServerIP + " -all"}
+
+		report := CheckDomainHealth(context.Background(), opts)
+		spf := findCheck(t, report, "spf")
+		if spf.Status != "pass" || spf.Points != 20 {
+			t.Fatalf("SPF delegasi include dengan IP server di record tujuan seharusnya pass 20 poin, dapat %+v", spf)
+		}
+		if report.SPFLookups != 1 {
+			t.Fatalf("mengharapkan 1 lookup SPF, dapat %d", report.SPFLookups)
+		}
+	})
+
+	t.Run("delegasi redirect mencakup IP server dan kebijakan terminal", func(t *testing.T) {
+		res, opts := buildPerfectFixture()
+		res.txtRecords["example.com"] = []string{"v=spf1 redirect=_spf.example.com"}
+		res.txtRecords["_spf.example.com"] = []string{"v=spf1 ip4:" + opts.ServerIP + " -all"}
+
+		report := CheckDomainHealth(context.Background(), opts)
+		spf := findCheck(t, report, "spf")
+		if spf.Status != "pass" || spf.Points != 20 {
+			t.Fatalf("SPF delegasi redirect dengan -all dan IP server di record tujuan seharusnya pass 20 poin, dapat %+v", spf)
+		}
+		if report.SPFLookups != 1 {
+			t.Fatalf("mengharapkan 1 lookup SPF, dapat %d", report.SPFLookups)
+		}
+	})
 }
 
 func TestHealthCheckDKIMMatching(t *testing.T) {
@@ -288,6 +318,50 @@ func TestHealthCheckDKIMMatching(t *testing.T) {
 		dkim := findCheck(t, report, "dkim")
 		if dkim.Status != "fail" || dkim.Points != 0 {
 			t.Fatalf("DKIM tidak cocok seharusnya fail dengan 0 poin, dapat %+v", dkim)
+		}
+	})
+
+	t.Run("kunci Base64 mentah dengan padding sama dengan", func(t *testing.T) {
+		rawKey := strings.Repeat("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A", 2) + "=="
+		res, opts := buildPerfectFixture()
+		opts.DKIMPublicKey = rawKey
+		res.txtRecords["fp202612._domainkey.example.com"] = []string{"v=DKIM1; k=rsa; p=" + rawKey}
+
+		report := CheckDomainHealth(context.Background(), opts)
+		if findCheck(t, report, "dkim").Status != "pass" {
+			t.Fatal("DKIM Base64 mentah dengan padding == seharusnya pass saat cocok")
+		}
+
+		res.txtRecords["fp202612._domainkey.example.com"] = []string{"v=DKIM1; k=rsa; p=KUNCIYANGSALAH=="}
+		mismatchReport := CheckDomainHealth(context.Background(), opts)
+		dkim := findCheck(t, mismatchReport, "dkim")
+		if dkim.Status != "fail" || dkim.Points != 0 {
+			t.Fatalf("DKIM Base64 mentah dengan padding == yang tidak cocok seharusnya fail, dapat %+v", dkim)
+		}
+
+		singlePadKey := strings.Repeat("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A", 2) + "A="
+		opts.DKIMPublicKey = singlePadKey
+		res.txtRecords["fp202612._domainkey.example.com"] = []string{"v=DKIM1; k=rsa; p=" + singlePadKey}
+		singlePass := CheckDomainHealth(context.Background(), opts)
+		if findCheck(t, singlePass, "dkim").Status != "pass" {
+			t.Fatal("DKIM Base64 mentah dengan padding = seharusnya pass saat cocok")
+		}
+
+		res.txtRecords["fp202612._domainkey.example.com"] = []string{"v=DKIM1; k=rsa; p=KUNCISALAH="}
+		singleFail := CheckDomainHealth(context.Background(), opts)
+		if findCheck(t, singleFail, "dkim").Status != "fail" {
+			t.Fatal("DKIM Base64 mentah dengan padding = yang tidak cocok seharusnya fail")
+		}
+	})
+
+	t.Run("record DKIM yang diharapkan rusak tanpa tag p gagal", func(t *testing.T) {
+		_, opts := buildPerfectFixture()
+		opts.DKIMPublicKey = "v=DKIM1; k=rsa"
+
+		report := CheckDomainHealth(context.Background(), opts)
+		dkim := findCheck(t, report, "dkim")
+		if dkim.Status != "fail" || dkim.Points != 0 {
+			t.Fatalf("expected DKIM tanpa tag p= seharusnya fail dengan 0 poin, dapat %+v", dkim)
 		}
 	})
 }
