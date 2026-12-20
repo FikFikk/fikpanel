@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +26,64 @@ func TestServiceManager(t *testing.T) {
 	defer s.Close()
 
 	mgr := NewManager(s.DB())
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// Suntikkan runner systemctl deterministik agar pengujian stabil lintas OS tanpa ketergantungan beban D-Bus CI
+	mgr.systemctlRunner = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "list-unit-files" {
+			return []byte(strings.Join([]string{
+				"nginx.service enabled enabled",
+				"sshd.service enabled enabled",
+				"docker.service enabled enabled",
+				"cron.service enabled enabled",
+			}, "\n") + "\n"), nil
+		}
+		if len(args) > 0 && args[0] == "show" {
+			return []byte(strings.Join([]string{
+				"Id=nginx.service",
+				"Description=A high performance web server",
+				"LoadState=loaded",
+				"ActiveState=active",
+				"SubState=running",
+				"UnitFileState=enabled",
+				"MainPID=101",
+				"MemoryCurrent=1048576",
+				"TasksCurrent=4",
+				"",
+				"Id=sshd.service",
+				"Description=OpenBSD Secure Shell server",
+				"LoadState=loaded",
+				"ActiveState=active",
+				"SubState=running",
+				"UnitFileState=enabled",
+				"MainPID=202",
+				"",
+				"Id=docker.service",
+				"Description=Docker Application Container Engine",
+				"LoadState=loaded",
+				"ActiveState=active",
+				"SubState=running",
+				"UnitFileState=enabled",
+				"MainPID=303",
+				"",
+				"Id=cron.service",
+				"Description=Regular background program processing daemon",
+				"LoadState=loaded",
+				"ActiveState=active",
+				"SubState=running",
+				"UnitFileState=enabled",
+				"MainPID=404",
+				"",
+				"Id=fikpanel.service",
+				"Description=fikpanel.service",
+				"LoadState=not-found",
+				"ActiveState=inactive",
+				"SubState=dead",
+				"",
+			}, "\n")), nil
+		}
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	if err := mgr.SeedDefaultServices(ctx); err != nil {
@@ -45,11 +103,14 @@ func TestServiceManager(t *testing.T) {
 		t.Fatalf("Gagal membaca daftar service: %v", err)
 	}
 
-	// Di Linux, ListServices menyaring unit not-found (mis. fikpanel.service belum terpasang di runner CI)
+	// Unit LoadState=not-found (fikpanel.service) tersaring, sementara 4 unit terpasang tetap terdeteksi
 	if len(list) < 3 {
 		t.Fatalf("Daftar service terdeteksi harus minimal berjumlah 3, ditemukan: %d", len(list))
 	}
 	for _, svc := range list {
+		if svc.Unit == "fikpanel.service" {
+			t.Errorf("Unit dengan LoadState=not-found seharusnya tersaring dari ListServices")
+		}
 		if svc.Unit == "" || svc.Category == "" {
 			t.Errorf("Metadata unit/kategori layanan tidak boleh kosong: %+v", svc)
 		}

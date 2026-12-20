@@ -30,8 +30,11 @@ func newWebmailTestFixture(t *testing.T) (*Server, *http.Cookie, *store.MailDoma
 	srv, adminCookie, cleanup := setupTestServerWithCookie(t)
 	tmp := t.TempDir()
 	srv.mailSrv = mailserver.NewManager(mailserver.Config{
-		Store:   srv.store,
-		MailSvc: srv.mail,
+		Store:     srv.store,
+		MailSvc:   srv.mail,
+		Runner:    &fakeMailServerRunner{},
+		Resolver:  fakeMailDNSResolver{},
+		PanelPort: 1405,
 		Paths: mailserver.OSPaths{
 			MailConfigDir:  filepath.Join(tmp, "mailcfg"),
 			VmailRoot:      filepath.Join(tmp, "vmail"),
@@ -44,7 +47,6 @@ func newWebmailTestFixture(t *testing.T) (*Server, *http.Cookie, *store.MailDoma
 			NginxEnabDir:   filepath.Join(tmp, "sites-enabled"),
 			LetsEncryptDir: filepath.Join(tmp, "letsencrypt"),
 		},
-		PanelPort: 1405,
 	})
 
 	ctx := context.Background()
@@ -510,6 +512,8 @@ func TestWebmailPortalEndToEndIMAP(t *testing.T) {
 	srv.mailSrv = mailserver.NewManager(mailserver.Config{
 		Store:         srv.store,
 		MailSvc:       srv.mail,
+		Runner:        &fakeMailServerRunner{},
+		Resolver:      fakeMailDNSResolver{},
 		LocalIMAPHost: "127.0.0.1",
 		LocalIMAPPort: ln.Addr().(*net.TCPAddr).Port,
 		LocalIMAPSec:  mail.SecurityNone,
@@ -796,8 +800,10 @@ func TestWebmailPortalMapSyncFailureStillReissuesCookie(t *testing.T) {
 	}
 	tmp := t.TempDir()
 	srv.mailSrv = mailserver.NewManager(mailserver.Config{
-		Store:   srv.store,
-		MailSvc: srv.mail,
+		Store:    srv.store,
+		MailSvc:  srv.mail,
+		Runner:   &fakeMailServerRunner{},
+		Resolver: fakeMailDNSResolver{},
 		Paths: mailserver.OSPaths{
 			MailConfigDir:  blockingFile,
 			VmailRoot:      filepath.Join(tmp, "vmail"),

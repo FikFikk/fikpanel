@@ -56,7 +56,16 @@ type CategoryStat struct {
 
 // Manager mengelola allowlist, deteksi dinamis, inspeksi mendalam, dan eksekusi layanan sistem
 type Manager struct {
-	db *sql.DB
+	db              *sql.DB
+	systemctlRunner func(ctx context.Context, args ...string) ([]byte, error)
+}
+
+// execSystemctl menjalankan perintah systemctl nyata atau runner uji yang disuntikkan
+func (m *Manager) execSystemctl(ctx context.Context, args ...string) ([]byte, error) {
+	if m.systemctlRunner != nil {
+		return m.systemctlRunner(ctx, args...)
+	}
+	return exec.CommandContext(ctx, "systemctl", args...).Output()
 }
 
 // NewManager membuat instance Service Manager baru
@@ -92,14 +101,14 @@ func (m *Manager) SeedDefaultServices(ctx context.Context) error {
 
 // discoverInstalledServices memindai unit service nyata di Linux dan mendaftarkannya otomatis
 func (m *Manager) discoverInstalledServices(ctx context.Context) error {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" && m.systemctlRunner == nil {
 		return nil
 	}
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	out, err := exec.CommandContext(cmdCtx, "systemctl", "list-unit-files", "--type=service", "--no-legend").Output()
+	out, err := m.execSystemctl(cmdCtx, "list-unit-files", "--type=service", "--no-legend")
 	if err != nil {
 		return err
 	}
@@ -376,8 +385,8 @@ func (m *Manager) ListServicesFiltered(ctx context.Context, scope, category, sea
 		},
 	}
 
-	// Di lingkungan non-Linux, berikan data tiruan realistis untuk pengujian antarmuka
-	if runtime.GOOS != "linux" {
+	// Di lingkungan non-Linux tanpa runner uji, berikan data tiruan realistis untuk pengujian antarmuka
+	if runtime.GOOS != "linux" && m.systemctlRunner == nil {
 		return m.mockServicesData(scope, category, search)
 	}
 
@@ -425,7 +434,7 @@ func (m *Manager) ListServicesFiltered(ctx context.Context, scope, category, sea
 		cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 
-		out, err := exec.CommandContext(cmdCtx, "systemctl", cmdArgs...).Output()
+		out, err := m.execSystemctl(cmdCtx, cmdArgs...)
 		if err != nil {
 			return nil, counts, fmt.Errorf("gagal mengeksekusi systemctl list-units: %w", err)
 		}
@@ -480,7 +489,7 @@ func (m *Manager) ListServicesFiltered(ctx context.Context, scope, category, sea
 		showArgs = append(showArgs, "--property="+properties)
 
 		cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		out, err := exec.CommandContext(cmdCtx, "systemctl", showArgs...).Output()
+		out, err := m.execSystemctl(cmdCtx, showArgs...)
 		cancel()
 		if err != nil {
 			continue
