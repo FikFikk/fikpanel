@@ -840,3 +840,38 @@ func TestWebmailPortalMapSyncFailureStillReissuesCookie(t *testing.T) {
 		t.Fatalf("cookie baru harus tetap aktif (200), dapat %d %s", meNew.Code, meNew.Body.String())
 	}
 }
+
+func TestWebmailHostIsolationMiddleware(t *testing.T) {
+	srv, adminCookie, dom, _, cleanup := newWebmailTestFixture(t)
+	defer cleanup()
+
+	// 1. Akses GET / melalui Host: webmail.example.test langsung redirect 302 ke /webmail/
+	reqRoot := httptest.NewRequest(http.MethodGet, "https://"+dom.WebmailHostname+"/", nil)
+	reqRoot.Host = dom.WebmailHostname
+	recRoot := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recRoot, reqRoot)
+	if recRoot.Code != http.StatusFound || recRoot.Header().Get("Location") != "/webmail/" {
+		t.Fatalf("GET / pada host webmail harus 302 -> /webmail/, dapat %d loc=%q", recRoot.Code, recRoot.Header().Get("Location"))
+	}
+
+	// 2. Endpoint admin /api/* melalui Host: webmail.example.test wajib ditolak 404 bahkan dengan cookie admin!
+	for _, adminPath := range []string{"/api/sites", "/api/mailserver/status", "/api/settings"} {
+		reqAdmin := httptest.NewRequest(http.MethodGet, "https://"+dom.WebmailHostname+adminPath, nil)
+		reqAdmin.Host = dom.WebmailHostname
+		reqAdmin.AddCookie(adminCookie)
+		recAdmin := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(recAdmin, reqAdmin)
+		if recAdmin.Code != http.StatusNotFound {
+			t.Fatalf("endpoint admin %s via host webmail wajib 404, dapat %d", adminPath, recAdmin.Code)
+		}
+	}
+
+	// 3. Endpoint /webmail/api/auth/me pada host webmail tetap diizinkan melewati middleware isolasi host (401 tanpa cookie webmail)
+	reqWM := httptest.NewRequest(http.MethodGet, "https://"+dom.WebmailHostname+"/webmail/api/auth/me", nil)
+	reqWM.Host = dom.WebmailHostname
+	recWM := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recWM, reqWM)
+	if recWM.Code != http.StatusUnauthorized {
+		t.Fatalf("/webmail/api/auth/me via host webmail harus lolos ke webmail auth (401), dapat %d", recWM.Code)
+	}
+}

@@ -1046,13 +1046,16 @@ func TestManagerCloudflareTunnelSyncAndPublicIPFunc(t *testing.T) {
 		t.Fatalf("TunnelTarget salah: %q", res.TunnelTarget)
 	}
 
-	var foundWebmailCNAME, foundPrivateA bool
+	var foundWebmailCNAME, foundPrivateA, foundQuotedDKIM bool
 	for _, saved := range cfFake.saved {
 		if saved.Name == "webmail.tunnel.example" && saved.Type == "CNAME" && saved.Content == "abc123.cfargotunnel.com" && saved.Proxied {
 			foundWebmailCNAME = true
 		}
 		if saved.Type == "A" && saved.Content == "192.168.1.50" {
 			foundPrivateA = true
+		}
+		if saved.Type == "TXT" && strings.Contains(saved.Name, "._domainkey.") && strings.HasPrefix(saved.Content, `"`) && strings.Contains(saved.Content, `" "`) {
+			foundQuotedDKIM = true
 		}
 	}
 	if !foundWebmailCNAME {
@@ -1061,8 +1064,20 @@ func TestManagerCloudflareTunnelSyncAndPublicIPFunc(t *testing.T) {
 	if foundPrivateA {
 		t.Fatalf("IP LAN privat 192.168.1.50 tidak boleh dipublikasikan sebagai record A ke Cloudflare")
 	}
+	if !foundQuotedDKIM {
+		t.Fatalf("record TXT DKIM > 255 byte wajib di-quote per chunk 255 byte untuk Cloudflare API v4, saved=%+v", cfFake.saved)
+	}
 	if len(res.Warnings) < 2 {
 		t.Fatalf("peringatan panduan Public Hostname Tunnel & NAT wajib disertakan, didapat: %+v", res.Warnings)
+	}
+
+	// Re-sync kedua dengan konten DKIM ber-kutip harus mendeteksi unchanged tanpa update ulang.
+	res2, err := mgrTunnel.SyncDomainToCloudflare(ctx, dom.ID)
+	if err != nil {
+		t.Fatalf("SyncDomainToCloudflare kedua gagal: %v", err)
+	}
+	if res2.Created != 0 || res2.Updated != 0 {
+		t.Fatalf("re-sync identik harus 0 created & 0 updated, didapat created=%d updated=%d", res2.Created, res2.Updated)
 	}
 
 	// 3. Tanpa Cloudflare Tunnel, IP privat 192.168.1.50 harus ditolak secara eksplisit

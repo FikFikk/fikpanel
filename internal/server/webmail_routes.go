@@ -99,6 +99,32 @@ func (s *Server) webmailAccount(p *webmailPrincipal) mail.Account {
 	return s.mailSrv.BuildLocalMailAccount(p.Mailbox, p.Session.IMAPUsername, p.Secret)
 }
 
+// WebmailHostIsolationMiddleware mengisolasi permintaan yang datang melalui subdomain webmail.<domain>
+// (termasuk lewat Cloudflare Tunnel langsung ke port panel) agar "/" langsung diarahkan ke "/webmail/"
+// dan seluruh endpoint admin (/api/*, /pma/*, /mcp, dll.) diblokir ketat dengan 404.
+func (s *Server) WebmailHostIsolationMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.mailSrv != nil && s.mailSrv.IsWebmailHostname(r.Context(), r.Host) {
+			p := r.URL.Path
+			switch {
+			case p == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+				http.Redirect(w, r, "/webmail/", http.StatusFound)
+				return
+			case p == "/webmail" || strings.HasPrefix(p, "/webmail/") ||
+				strings.HasPrefix(p, "/assets/") || p == "/favicon.svg" || p == "/healthz":
+				next.ServeHTTP(w, r)
+				return
+			default:
+				writeJSON(w, http.StatusNotFound, map[string]string{
+					"error": "halaman tidak ditemukan pada portal webmail",
+				})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // webmailCSRFMiddleware mewajibkan header X-Webmail-Request pada operasi mutasi portal webmail
 func (s *Server) webmailCSRFMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

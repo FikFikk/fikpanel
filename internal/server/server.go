@@ -146,7 +146,7 @@ func (s *Server) TLSEnabled() bool { return s.certs != nil }
 // Version mengembalikan versi biner server aktif
 func (s *Server) Version() string {
 	if s.version == "" {
-		return "0.9.1"
+		return "0.9.2"
 	}
 	return s.version
 }
@@ -234,8 +234,8 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 	srv.StartMonitoringRecorder(srv.bgCtx)
 	srv.StartUptimeProber(srv.bgCtx)
 
-	// Terapkan rantai middleware keamanan (termasuk IP Allowlist bila diaktifkan)
-	handler := srv.SecurityHeadersMiddleware(srv.IPAllowlistMiddleware(srv.CSRFMiddleware(srv.mux)))
+	// Terapkan rantai middleware keamanan (termasuk isolasi subdomain webmail.<domain> & IP Allowlist)
+	handler := srv.SecurityHeadersMiddleware(srv.IPAllowlistMiddleware(srv.WebmailHostIsolationMiddleware(srv.CSRFMiddleware(srv.mux))))
 
 	srv.server = &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),

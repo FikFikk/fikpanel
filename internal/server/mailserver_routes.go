@@ -179,7 +179,7 @@ func writeMailServerError(w http.ResponseWriter, op string, err error) {
 	case errors.Is(err, mailserver.ErrMapSyncFailed):
 		log.Printf("mailserver %s: %v", op, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
-			"error": "sinkronisasi peta server email gagal; silakan periksa log server",
+			"error": "sinkronisasi peta Postfix/Dovecot gagal; pastikan stack Mail Server terpasang di tab Ringkasan & Stack atau periksa log server",
 		})
 	default:
 		log.Printf("mailserver %s: %v", op, err)
@@ -702,14 +702,17 @@ func (s *Server) handleMailServerSyncCloudflare(w http.ResponseWriter, r *http.R
 		case strings.Contains(msg, "belum dikonfigurasi"),
 			strings.Contains(msg, "belum diketahui"),
 			strings.Contains(msg, "belum terdeteksi"),
-			strings.Contains(msg, "API Token Cloudflare"):
+			strings.Contains(msg, "API Token Cloudflare"),
+			strings.Contains(msg, "Cloudflare API error:"),
+			strings.Contains(msg, "gagal menyimpan record"):
+			log.Printf("mailserver dns.sync_cloudflare: %v", err)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
-		case strings.Contains(msg, "gagal membaca daftar zona"),
+		case strings.Contains(msg, "gagal mencari zona"),
+			strings.Contains(msg, "gagal membaca daftar zona"),
 			strings.Contains(msg, "gagal membaca record DNS"),
-			strings.Contains(msg, "gagal menyimpan record"),
 			strings.Contains(msg, "gagal menginisialisasi klien Cloudflare"):
 			log.Printf("mailserver dns.sync_cloudflare: %v", err)
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "komunikasi ke API Cloudflare gagal; periksa token dan konektivitas server"})
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "komunikasi ke API Cloudflare gagal: " + msg})
 		default:
 			writeMailServerError(w, "dns.sync_cloudflare", err)
 		}

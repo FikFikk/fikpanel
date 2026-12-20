@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ type Config struct {
 type Zone struct {
 	ID                string      `json:"id"`
 	Name              string      `json:"name"`
+	AccountID         string      `json:"account_id,omitempty"`
 	Status            string      `json:"status"` // 'active', 'pending', 'active (DNS Terdeteksi)'
 	Paused            bool        `json:"paused"`
 	DevelopmentMode   int         `json:"development_mode"`
@@ -1298,4 +1301,194 @@ func (c *Client) ToggleDevelopmentMode(ctx context.Context, zoneID string, enabl
 		val = "on"
 	}
 	return c.UpdateZoneSetting(ctx, zoneID, "development_mode", val)
+}
+
+var cfIdentifierRe = regexp.MustCompile(`^[a-fA-F0-9-]{8,64}$`)
+
+// FindZoneByName mencari satu zona Cloudflare secara cepat berdasarkan nama domain tanpa memindai seluruh akun
+func (c *Client) FindZoneByName(ctx context.Context, domain string) (*Zone, error) {
+	token, email, err := c.getCredentials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cleanDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if cleanDomain == "" {
+		return nil, fmt.Errorf("nama domain tidak valid")
+	}
+
+	endpoint := "https://api.cloudflare.com/client/v4/zones?name=" + url.QueryEscape(cleanDomain) + "&per_page=5"
+	// #nosec G704 -- host tetap api.cloudflare.com dengan query nama domain ter-escape
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	applyAuthHeaders(req, token, email)
+
+	// #nosec G704 -- panggilan ke endpoint resmi Cloudflare API v4
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("koneksi ke Cloudflare gagal: %w", err)
+	}
+	defer resp.Body.Close()
+
+	var cfResp struct {
+		Success bool `json:"success"`
+		Result  []struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			Status  string `json:"status"`
+			Account struct {
+				ID string `json:"id"`
+			} `json:"account"`
+		} `json:"result"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&cfResp); err != nil {
+		return nil, fmt.Errorf("gagal membaca respon Cloudflare: %w", err)
+	}
+	if !cfResp.Success {
+		msg := "Cloudflare API menolak permintaan daftar zona"
+		if len(cfResp.Errors) > 0 && cfResp.Errors[0].Message != "" {
+			msg = cfResp.Errors[0].Message
+		}
+		return nil, fmt.Errorf("Cloudflare API error: %s", msg)
+	}
+
+	for _, z := range cfResp.Result {
+		if strings.EqualFold(strings.TrimSuffix(z.Name, "."), cleanDomain) {
+			return &Zone{
+				ID:        z.ID,
+				Name:      z.Name,
+				AccountID: z.Account.ID,
+				Status:    z.Status,
+				Source:    "cloudflare_api",
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("zona Cloudflare untuk domain %s tidak ditemukan (pastikan token memiliki izin Zone -> Zone -> Read)", cleanDomain)
+}
+
+// EnsureTunnelPublicHostname menambahkan aturan ingress Public Hostname pada Cloudflare Tunnel bila belum terdaftar
+func (c *Client) EnsureTunnelPublicHostname(ctx context.Context, accountID, tunnelID, hostname, serviceURL string) (bool, error) {
+	acc := strings.TrimSpace(accountID)
+	tun := strings.TrimSpace(tunnelID)
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	svc := strings.TrimSpace(serviceURL)
+	if !cfIdentifierRe.MatchString(acc) || !cfIdentifierRe.MatchString(tun) || host == "" || svc == "" {
+		return false, fmt.Errorf("parameter Cloudflare Tunnel tidak valid")
+	}
+
+	token, email, err := c.getCredentials(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	endpoint := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/cfd_tunnel/%s/configurations", acc, tun)
+	// #nosec G704 -- host tetap api.cloudflare.com dengan accountID & tunnelID tervalidasi regex ketat
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false, err
+	}
+	applyAuthHeaders(getReq, token, email)
+
+	// #nosec G704 -- panggilan ke endpoint resmi Cloudflare API v4
+	getResp, err := c.httpClient.Do(getReq)
+	if err != nil {
+		return false, fmt.Errorf("gagal membaca konfigurasi Cloudflare Tunnel: %w", err)
+	}
+	defer getResp.Body.Close()
+
+	var cfgResp struct {
+		Success bool `json:"success"`
+		Result  struct {
+			Config map[string]interface{} `json:"config"`
+		} `json:"result"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.NewDecoder(getResp.Body).Decode(&cfgResp); err != nil {
+		return false, fmt.Errorf("gagal mem-parsing konfigurasi Cloudflare Tunnel: %w", err)
+	}
+	if !cfgResp.Success {
+		msg := "token belum memiliki izin Account -> Cloudflare Tunnel -> Edit"
+		if len(cfgResp.Errors) > 0 && cfgResp.Errors[0].Message != "" {
+			msg = cfgResp.Errors[0].Message
+		}
+		return false, fmt.Errorf("%s", msg)
+	}
+
+	cfgObj := cfgResp.Result.Config
+	if cfgObj == nil {
+		cfgObj = map[string]interface{}{}
+	}
+	rawIngress, _ := cfgObj["ingress"].([]interface{})
+	for _, entry := range rawIngress {
+		if m, ok := entry.(map[string]interface{}); ok {
+			if h, _ := m["hostname"].(string); strings.EqualFold(strings.TrimSpace(h), host) {
+				// Aturan Public Hostname untuk domain webmail sudah tersedia
+				return false, nil
+			}
+		}
+	}
+
+	newRule := map[string]interface{}{
+		"hostname": host,
+		"service":  svc,
+	}
+	// Sisipkan tepat sebelum aturan catch-all (entri tanpa hostname) di akhir slice ingress
+	updatedIngress := make([]interface{}, 0, len(rawIngress)+2)
+	inserted := false
+	for _, entry := range rawIngress {
+		if m, ok := entry.(map[string]interface{}); ok {
+			h, _ := m["hostname"].(string)
+			if strings.TrimSpace(h) == "" && !inserted {
+				updatedIngress = append(updatedIngress, newRule)
+				inserted = true
+			}
+		}
+		updatedIngress = append(updatedIngress, entry)
+	}
+	if !inserted {
+		updatedIngress = append(updatedIngress, newRule, map[string]interface{}{"service": "http_status:404"})
+	}
+	cfgObj["ingress"] = updatedIngress
+
+	putBody, err := json.Marshal(map[string]interface{}{"config": cfgObj})
+	if err != nil {
+		return false, err
+	}
+	// #nosec G704 -- host tetap api.cloudflare.com dengan accountID & tunnelID tervalidasi regex ketat
+	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(putBody))
+	if err != nil {
+		return false, err
+	}
+	applyAuthHeaders(putReq, token, email)
+
+	// #nosec G704 -- panggilan ke endpoint resmi Cloudflare API v4
+	putResp, err := c.httpClient.Do(putReq)
+	if err != nil {
+		return false, fmt.Errorf("gagal memperbarui konfigurasi Cloudflare Tunnel: %w", err)
+	}
+	defer putResp.Body.Close()
+
+	var putRes struct {
+		Success bool `json:"success"`
+		Errors  []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.NewDecoder(putResp.Body).Decode(&putRes); err != nil {
+		return false, fmt.Errorf("gagal membaca respon pembaruan Cloudflare Tunnel: %w", err)
+	}
+	if !putRes.Success {
+		msg := "token belum memiliki izin Account -> Cloudflare Tunnel -> Edit"
+		if len(putRes.Errors) > 0 && putRes.Errors[0].Message != "" {
+			msg = putRes.Errors[0].Message
+		}
+		return false, fmt.Errorf("%s", msg)
+	}
+	return true, nil
 }

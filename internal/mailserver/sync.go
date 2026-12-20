@@ -474,29 +474,36 @@ func SyncMailMaps(
 
 	for _, mapPath := range hashMaps {
 		if out, err := runner.Run(ctx, "postmap", mapPath); err != nil {
+			// Bila Postfix belum terpasang di host, berkas peta teks tetap tersimpan dan akan dikompilasi saat instalasi stack.
+			if errors.Is(err, exec.ErrNotFound) {
+				return nil
+			}
 			msg := strings.TrimSpace(string(out))
 			if msg != "" {
-				return fmt.Errorf("gagal mengompilasi peta Postfix %s: %s: %w", filepath.Base(mapPath), msg, err)
+				return fmt.Errorf("%w: gagal mengompilasi peta Postfix %s: %s: %w", ErrMapSyncFailed, filepath.Base(mapPath), msg, err)
 			}
-			return fmt.Errorf("gagal mengompilasi peta Postfix %s: %w", filepath.Base(mapPath), err)
+			return fmt.Errorf("%w: gagal mengompilasi peta Postfix %s: %w", ErrMapSyncFailed, filepath.Base(mapPath), err)
 		}
 		if mapPath == saslPasswdPath {
 			if err := chmodIfExists(saslPasswdPath+".db", 0600); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", ErrMapSyncFailed, err)
 			}
 		}
 	}
 
 	// Kompilasi sni_maps wajib memakai postmap -F agar Postfix 3.4+ menyematkan isi PEM cert dan key.
 	if out, err := runner.Run(ctx, "postmap", "-F", "hash:"+sniMapsPath); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		}
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
-			return fmt.Errorf("gagal mengompilasi peta SNI Postfix %s: %s: %w", filepath.Base(sniMapsPath), msg, err)
+			return fmt.Errorf("%w: gagal mengompilasi peta SNI Postfix %s: %s: %w", ErrMapSyncFailed, filepath.Base(sniMapsPath), msg, err)
 		}
-		return fmt.Errorf("gagal mengompilasi peta SNI Postfix %s: %w", filepath.Base(sniMapsPath), err)
+		return fmt.Errorf("%w: gagal mengompilasi peta SNI Postfix %s: %w", ErrMapSyncFailed, filepath.Base(sniMapsPath), err)
 	}
 	if err := chmodIfExists(sniMapsPath+".db", 0600); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrMapSyncFailed, err)
 	}
 
 	// Reload layanan bersifat non-fatal agar lingkungan tanpa systemd atau layanan belum berjalan tidak menggagalkan sinkronisasi peta.

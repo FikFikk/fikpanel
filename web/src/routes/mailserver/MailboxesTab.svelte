@@ -974,40 +974,14 @@
         </span>
 
         <div class="mb-webmail-urls">
-          <!-- Jalur /webmail/ di origin panel selalu siap dibuka langsung tanpa menunggu propagasi DNS/TLS -->
-          <div class="mb-url-group">
-            <a
-              href="/webmail/"
-              class="btn btn--primary btn--xs"
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Buka portal Webmail sekarang melalui origin panel"
-            >
-              <i class="ri-mail-open-line" aria-hidden="true"></i>
-              <span>Buka Webmail (/webmail/)</span>
-            </a>
-            <button
-              type="button"
-              class="btn btn--ghost btn--xs"
-              onclick={() => handleCopy('wm-fallback', webmailFallbackUrl, 'URL Webmail panel')}
-              aria-label="Salin URL Webmail panel"
-              title="Salin URL Webmail panel"
-            >
-              <i
-                class={copiedKey === 'wm-fallback' ? 'ri-check-line' : 'ri-file-copy-line'}
-                aria-hidden="true"
-              ></i>
-            </button>
-          </div>
-
           {#if selectedDomain.webmail_enabled && webmailDomainUrl}
             <div class="mb-url-group">
               <a
                 href={webmailDomainUrl}
-                class="mb-url-chip"
+                class={selectedDomain.tls_enabled ? 'btn btn--primary btn--xs' : 'mb-url-chip'}
                 target="_blank"
                 rel="noopener noreferrer"
-                title="Subdomain webmail khusus (memerlukan record DNS A/CNAME aktif)"
+                title="Subdomain webmail khusus (otomatis mengarahkan / ke /webmail/)"
               >
                 <i class="ri-external-link-line" aria-hidden="true"></i>
                 <span>{webmailDomainUrl}</span>
@@ -1029,7 +1003,7 @@
                 class="btn btn--secondary btn--xs"
                 onclick={handleQuickSyncCloudflare}
                 disabled={syncingCloudflare}
-                title="Buat/perbarui record DNS webmail dan email otomatis di Cloudflare"
+                title="Sinkronkan DNS & Public Hostname Cloudflare Tunnel untuk subdomain webmail"
               >
                 {#if syncingCloudflare}
                   <span class="spinner" aria-hidden="true"></span>
@@ -1041,6 +1015,32 @@
               </button>
             </div>
           {/if}
+
+          <!-- Jalur /webmail/ di origin panel selalu siap dibuka langsung tanpa menunggu propagasi DNS/TLS -->
+          <div class="mb-url-group">
+            <a
+              href="/webmail/"
+              class={selectedDomain.tls_enabled ? 'mb-url-chip' : 'btn btn--primary btn--xs'}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Buka portal Webmail sekarang melalui origin panel"
+            >
+              <i class="ri-mail-open-line" aria-hidden="true"></i>
+              <span>Buka Webmail (/webmail/)</span>
+            </a>
+            <button
+              type="button"
+              class="btn btn--ghost btn--xs"
+              onclick={() => handleCopy('wm-fallback', webmailFallbackUrl, 'URL Webmail panel')}
+              aria-label="Salin URL Webmail panel"
+              title="Salin URL Webmail panel"
+            >
+              <i
+                class={copiedKey === 'wm-fallback' ? 'ri-check-line' : 'ri-file-copy-line'}
+                aria-hidden="true"
+              ></i>
+            </button>
+          </div>
         </div>
       </div>
 

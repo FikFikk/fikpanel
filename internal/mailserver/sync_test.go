@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -454,6 +455,22 @@ func TestSyncMailMapsValidationAndPostmapFailure(t *testing.T) {
 	err := SyncMailMaps(context.Background(), paths, runner, validDomains, nil, nil, nil, "")
 	if err == nil || !strings.Contains(err.Error(), "valias") {
 		t.Fatalf("seharusnya mengembalikan error postmap valias, didapat: %v", err)
+	}
+	if !errors.Is(err, ErrMapSyncFailed) {
+		t.Fatalf("error postmap nyata wajib membungkus ErrMapSyncFailed, didapat: %v", err)
+	}
+
+	// Saat biner postmap belum terpasang (exec.ErrNotFound), berkas peta teks tetap ditulis tanpa error 500.
+	noPostfixRunner := &mockCommandRunner{
+		fn: func(name string, _ ...string) ([]byte, error) {
+			if name == "postmap" {
+				return nil, &exec.Error{Name: "postmap", Err: exec.ErrNotFound}
+			}
+			return nil, nil
+		},
+	}
+	if err := SyncMailMaps(context.Background(), paths, noPostfixRunner, validDomains, nil, nil, nil, ""); err != nil {
+		t.Fatalf("SyncMailMaps seharusnya melewati postmap saat Postfix belum terpasang (exec.ErrNotFound), didapat: %v", err)
 	}
 	for _, call := range runner.calls {
 		if call.name == "systemctl" {

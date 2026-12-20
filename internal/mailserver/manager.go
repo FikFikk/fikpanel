@@ -59,6 +59,17 @@ type CloudflareDNSClient interface {
 // Pastikan *cloudflare.Client selalu memenuhi kontrak CloudflareDNSClient.
 var _ CloudflareDNSClient = (*cloudflare.Client)(nil)
 
+// Antarmuka opsional klien Cloudflare untuk lookup zona cepat, hapus record konflik, dan konfigurasi Tunnel.
+type cloudflareZoneFinder interface {
+	FindZoneByName(ctx context.Context, domain string) (*cloudflare.Zone, error)
+}
+type cloudflareDNSDeleter interface {
+	DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error
+}
+type cloudflareTunnelConfigurator interface {
+	EnsureTunnelPublicHostname(ctx context.Context, accountID, tunnelID, hostname, serviceURL string) (bool, error)
+}
+
 // CloudflareSyncItem mencatat hasil sinkronisasi satu record DNS pada Cloudflare.
 type CloudflareSyncItem struct {
 	Type    string `json:"type"`
@@ -114,6 +125,58 @@ type Manager struct {
 	hasCustomRunner bool
 	installer       *installRegistry
 	syncMu          sync.Mutex
+
+	webmailHostMu  sync.RWMutex
+	webmailHosts   map[string]bool
+	webmailHostExp time.Time
+}
+
+// invalidateWebmailHostCache membersihkan cache hostname webmail setelah perubahan domain email.
+func (m *Manager) invalidateWebmailHostCache() {
+	m.webmailHostMu.Lock()
+	m.webmailHosts = nil
+	m.webmailHostExp = time.Time{}
+	m.webmailHostMu.Unlock()
+}
+
+// IsWebmailHostname memeriksa apakah Host HTTP cocok dengan webmail_hostname domain email aktif.
+func (m *Manager) IsWebmailHostname(ctx context.Context, rawHost string) bool {
+	if m.cfg.Store == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if host == "" {
+		return false
+	}
+
+	now := time.Now()
+	m.webmailHostMu.RLock()
+	if m.webmailHosts != nil && now.Before(m.webmailHostExp) {
+		ok := m.webmailHosts[host]
+		m.webmailHostMu.RUnlock()
+		return ok
+	}
+	m.webmailHostMu.RUnlock()
+
+	domains, err := m.cfg.Store.ListMailDomains(ctx)
+	if err != nil {
+		return false
+	}
+	fresh := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		if d.Active && d.WebmailEnabled && strings.TrimSpace(d.WebmailHostname) != "" {
+			fresh[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d.WebmailHostname), "."))] = true
+		}
+	}
+
+	m.webmailHostMu.Lock()
+	m.webmailHosts = fresh
+	m.webmailHostExp = now.Add(5 * time.Second)
+	m.webmailHostMu.Unlock()
+	return fresh[host]
 }
 
 // fillDefaultOSPaths mengisi seluruh field OSPaths yang kosong memakai nilai produksi DefaultOSPaths().
@@ -426,8 +489,10 @@ func (m *Manager) CreateDomain(ctx context.Context, domain, mailHostname, webmai
 	if _, err := m.cfg.Store.CreateMailDomain(ctx, dom); err != nil {
 		return nil, nil, err
 	}
+	m.invalidateWebmailHostCache()
 	if err := WriteDKIMPrivateKey(keyPath, privPEM); err != nil {
 		_ = m.cfg.Store.DeleteMailDomain(ctx, dom.ID)
+		m.invalidateWebmailHostCache()
 		return nil, nil, err
 	}
 
@@ -541,6 +606,7 @@ func (m *Manager) DeleteDomain(ctx context.Context, id int64, purgeMaildir bool)
 	if err := m.cfg.Store.DeleteMailDomain(ctx, id); err != nil {
 		return err
 	}
+	m.invalidateWebmailHostCache()
 
 	if m.cfg.MailSvc != nil {
 		for _, mb := range mailboxes {
@@ -686,6 +752,7 @@ func (m *Manager) UpdateDomainPolicy(ctx context.Context, id int64, in DMARCPoli
 	if err := m.cfg.Store.UpdateMailDomainPolicy(ctx, dom); err != nil {
 		return nil, nil, err
 	}
+	m.invalidateWebmailHostCache()
 	if err := m.SyncMaps(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -845,7 +912,57 @@ func detectCloudflareTunnelTarget(existing []cloudflare.DNSRecord, domain string
 	return fallback
 }
 
-// SyncDomainToCloudflare melakukan upsert seluruh record DNS email domain ke Cloudflare (termasuk dukungan CNAME Cloudflare Tunnel untuk webmail).
+// formatCloudflareTXTContent memecah nilai TXT > 255 byte menjadi potongan ber-kutip ganda sesuai spesifikasi Cloudflare API v4.
+func formatCloudflareTXTContent(val string) string {
+	trimmed := strings.TrimSpace(val)
+	if len(trimmed) <= 255 {
+		return trimmed
+	}
+	chunks := SplitTXTRecordChunks(trimmed)
+	quoted := make([]string, 0, len(chunks))
+	for _, ch := range chunks {
+		escaped := strings.ReplaceAll(ch, "\\", "\\\\")
+		escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
+		quoted = append(quoted, `"`+escaped+`"`)
+	}
+	return strings.Join(quoted, " ")
+}
+
+// normalizeTXTForCompare menyatukan kembali potongan TXT ber-kutip ganda agar perbandingan konten Cloudflare konsisten.
+func normalizeTXTForCompare(val string) string {
+	s := strings.TrimSpace(val)
+	if !strings.Contains(s, `"`) {
+		return s
+	}
+	var b strings.Builder
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			b.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() > 0 {
+		return strings.TrimSpace(b.String())
+	}
+	return strings.Trim(s, `"`)
+}
+
+// SyncDomainToCloudflare melakukan upsert seluruh record DNS email domain ke Cloudflare (termasuk dukungan CNAME & ingress Cloudflare Tunnel untuk webmail).
 func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (CloudflareSyncResult, error) {
 	var result CloudflareSyncResult
 	if err := m.requireStore(); err != nil {
@@ -868,16 +985,23 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 		return result, fmt.Errorf("gagal menginisialisasi klien Cloudflare: %w", err)
 	}
 
-	zones, err := cf.ListZones(ctx, serverIP)
-	if err != nil {
-		return result, fmt.Errorf("gagal membaca daftar zona Cloudflare: %w", err)
-	}
-
 	var matchedZone *cloudflare.Zone
-	for i := range zones {
-		if strings.EqualFold(strings.TrimSuffix(zones[i].Name, "."), dom.Domain) {
-			matchedZone = &zones[i]
-			break
+	if finder, ok := cf.(cloudflareZoneFinder); ok {
+		z, zErr := finder.FindZoneByName(ctx, dom.Domain)
+		if zErr != nil {
+			return result, fmt.Errorf("gagal mencari zona Cloudflare untuk %s: %w", dom.Domain, zErr)
+		}
+		matchedZone = z
+	} else {
+		zones, zErr := cf.ListZones(ctx, serverIP)
+		if zErr != nil {
+			return result, fmt.Errorf("gagal membaca daftar zona Cloudflare: %w", zErr)
+		}
+		for i := range zones {
+			if strings.EqualFold(strings.TrimSuffix(zones[i].Name, "."), dom.Domain) {
+				matchedZone = &zones[i]
+				break
+			}
 		}
 	}
 	if matchedZone == nil {
@@ -912,6 +1036,7 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 	result.Items = make([]CloudflareSyncItem, 0, len(specs))
 
 	webmailFQDN := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(dom.WebmailHostname), "."))
+	tunnelIngressAutoReady := false
 
 	for _, spec := range specs {
 		targetType := strings.ToUpper(spec.Type)
@@ -927,10 +1052,16 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 			proxied = true
 			spec.Type = "CNAME"
 			spec.Value = tunnelTarget
-			result.Warnings = append(result.Warnings, fmt.Sprintf(
-				"Cloudflare Tunnel terdeteksi (%s): CNAME %s (Proxied) telah disiapkan. Tambahkan Public Hostname %s -> http://127.0.0.1:%d di Cloudflare Zero Trust Tunnel jika belum terdaftar.",
-				tunnelTarget, recName, recName, m.cfg.PanelPort,
-			))
+
+			// Hapus record A/AAAA lama pada webmail.<domain> bila ada agar Cloudflare tidak menolak CNAME (error 81053).
+			if deleter, ok := cf.(cloudflareDNSDeleter); ok {
+				for _, ex := range existing {
+					exName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ex.Name), "."))
+					if exName == recName && (strings.EqualFold(ex.Type, "A") || strings.EqualFold(ex.Type, "AAAA")) && ex.ID != "" {
+						_ = deleter.DeleteDNSRecord(ctx, matchedZone.ID, ex.ID)
+					}
+				}
+			}
 		} else if targetType == "A" && !publicIPOK {
 			// Jangan menuliskan IP LAN/NAT privat ke DNS publik.
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
@@ -938,6 +1069,12 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 				recName, serverIP,
 			))
 			continue
+		}
+
+		// Record TXT > 255 byte (seperti kunci DKIM 2048-bit) wajib dikirim dalam potongan ber-kutip ganda untuk Cloudflare API v4.
+		saveContent := content
+		if targetType == "TXT" {
+			saveContent = formatCloudflareTXTContent(content)
 		}
 
 		match, found := matchCloudflareRecord(existing, dom.Domain, spec)
@@ -950,6 +1087,9 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 
 		if found {
 			sameContent := strings.Trim(strings.TrimSpace(match.Content), "\"") == strings.Trim(strings.TrimSpace(content), "\"")
+			if targetType == "TXT" {
+				sameContent = normalizeTXTForCompare(match.Content) == normalizeTXTForCompare(content)
+			}
 			sameProxied := (targetType != "A" && targetType != "AAAA" && targetType != "CNAME") || match.Proxied == proxied
 			samePriority := targetType != "MX" || match.Priority == spec.Priority
 			if sameContent && sameProxied && samePriority {
@@ -962,7 +1102,7 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 		input := cloudflare.DNSRecordInput{
 			Type:     targetType,
 			Name:     recName,
-			Content:  content,
+			Content:  saveContent,
 			Proxied:  proxied,
 			TTL:      1,
 			Priority: spec.Priority,
@@ -983,6 +1123,34 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 			result.Created++
 		}
 		result.Items = append(result.Items, item)
+	}
+
+	// Bila Cloudflare Tunnel terdeteksi untuk webmail, upayakan penambahan Public Hostname otomatis via API Tunnel.
+	if tunnelTarget != "" && dom.WebmailEnabled && webmailFQDN != "" {
+		tunnelID := strings.TrimSuffix(tunnelTarget, ".cfargotunnel.com")
+		serviceURL := fmt.Sprintf("http://127.0.0.1:%d", m.cfg.PanelPort)
+		if cfgClient, ok := cf.(cloudflareTunnelConfigurator); ok && matchedZone.AccountID != "" && tunnelID != "" {
+			if _, tunErr := cfgClient.EnsureTunnelPublicHostname(ctx, matchedZone.AccountID, tunnelID, webmailFQDN, serviceURL); tunErr == nil {
+				tunnelIngressAutoReady = true
+				_ = m.cfg.Store.UpdateMailDomainTLS(ctx, dom.ID, true)
+			} else {
+				result.Warnings = append(result.Warnings, fmt.Sprintf(
+					"CNAME %s -> %s berhasil dibuat, namun Public Hostname Tunnel belum bisa ditambahkan otomatis (%s). Tambahkan di Cloudflare Zero Trust -> Tunnel -> Public Hostname: %s -> %s.",
+					webmailFQDN, tunnelTarget, tunErr.Error(), webmailFQDN, serviceURL,
+				))
+			}
+		} else {
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				"Cloudflare Tunnel terdeteksi (%s): CNAME %s (Proxied) telah dibuat. Tambahkan Public Hostname %s -> %s di Cloudflare Zero Trust Tunnel jika belum terdaftar.",
+				tunnelTarget, webmailFQDN, webmailFQDN, serviceURL,
+			))
+		}
+		if tunnelIngressAutoReady {
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				"Cloudflare Tunnel Public Hostname %s -> %s aktif otomatis dengan HTTPS Cloudflare Edge.",
+				webmailFQDN, serviceURL,
+			))
+		}
 	}
 
 	return result, nil
@@ -1235,10 +1403,11 @@ func (m *Manager) CreateMailbox(ctx context.Context, domainID int64, localPart, 
 		return nil, err
 	}
 	if err := m.createMaildirSkeleton(dom.Domain, normLocal); err != nil {
+		_ = m.cfg.Store.DeleteMailMailbox(ctx, mb.ID)
 		return nil, err
 	}
 	if err := m.SyncMaps(ctx); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrMapSyncFailed, err)
 	}
 	return mb, nil
 }
