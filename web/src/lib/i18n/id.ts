@@ -14,6 +14,7 @@ export const dictID = {
   'nav.item.website': 'Website',
   'nav.item.php': 'PHP Manager',
   'nav.item.appstore': 'App Store',
+  'nav.item.mailserver': 'Mail Server & Email',
   'nav.item.mail': 'Webmail',
   'nav.item.databases': 'Database',
   'nav.item.files': 'Berkas',
@@ -377,6 +378,10 @@ export const dictID = {
   'terminal.search_cmd': 'Cari command…',
   'terminal.empty_servers': 'Belum ada remote server tersimpan.',
   'terminal.empty_commands': 'Tidak ada perintah yang cocok.',
+
+  // Halaman Mail Server & Email
+  'mailserver.title': 'Mail Server & Email',
+  'mailserver.subtitle': 'Kelola stack Postfix/Dovecot/Rspamd, domain mail, akun email & alias, DNS SPF/DKIM/DMARC, dan portal webmail mandiri webmail.<domain>',
 } as const;
 
 export type TranslationKey = keyof typeof dictID;

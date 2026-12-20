@@ -15,6 +15,7 @@ export const dictEN: Record<TranslationKey, string> = {
   'nav.item.website': 'Websites',
   'nav.item.php': 'PHP Manager',
   'nav.item.appstore': 'App Store',
+  'nav.item.mailserver': 'Mail Server & Email',
   'nav.item.mail': 'Webmail',
   'nav.item.databases': 'Databases',
   'nav.item.files': 'Files',
@@ -378,4 +379,8 @@ export const dictEN: Record<TranslationKey, string> = {
   'terminal.search_cmd': 'Search commands…',
   'terminal.empty_servers': 'No remote servers saved yet.',
   'terminal.empty_commands': 'No matching commands found.',
+
+  // Halaman Mail Server & Email
+  'mailserver.title': 'Mail Server & Email',
+  'mailserver.subtitle': 'Manage Postfix/Dovecot/Rspamd stack, mail domains, mailbox accounts & aliases, SPF/DKIM/DMARC DNS, and standalone webmail.<domain> portal',
 };

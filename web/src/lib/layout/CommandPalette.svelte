@@ -31,6 +31,7 @@
     appstore: 'install software packages',
     databases: 'mysql mariadb postgres redis mongodb phpmyadmin sql',
     files: 'file manager editor folder upload zip',
+    mailserver: 'mailserver email postfix dovecot rspamd dkim spf dmarc mailbox webmail',
     mail: 'webmail email imap smtp inbox surat pesan',
     docker: 'container compose image volume network',
     k8s: 'kubernetes k3s pod deployment',

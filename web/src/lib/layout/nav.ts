@@ -32,6 +32,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'website', label: 'Website', icon: 'ri-global-line', group: 'website' },
   { id: 'php', label: 'PHP Manager', icon: 'ri-code-s-slash-line', group: 'website' },
   { id: 'appstore', label: 'App Store', icon: 'ri-apps-2-line', group: 'website' },
+  { id: 'mailserver', label: 'Mail Server & Email', icon: 'ri-mail-settings-line', group: 'website' },
   { id: 'mail', label: 'Webmail', icon: 'ri-mail-line', group: 'website' },
   // Data
   { id: 'databases', label: 'Databases', icon: 'ri-database-2-line', group: 'data' },
