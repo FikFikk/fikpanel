@@ -620,7 +620,7 @@ func (m *Manager) detectServiceStatus(ctx context.Context, name string) StackSer
 	return st
 }
 
-// resolveServerIP menentukan alamat IP server dari override konfigurasi, setting database, atau antarmuka jaringan lokal tanpa HTTP eksternal.
+// resolveServerIP menentukan alamat IP publik server dari override konfigurasi, setting database, penyedia IP publik, atau antarmuka lokal.
 func (m *Manager) resolveServerIP(ctx context.Context) string {
 	if candidate := strings.TrimSpace(m.cfg.ServerIP); net.ParseIP(candidate) != nil {
 		return candidate
@@ -633,12 +633,17 @@ func (m *Manager) resolveServerIP(ctx context.Context) string {
 			}
 		}
 	}
+	if m.cfg.PublicIPFunc != nil {
+		if candidate := strings.TrimSpace(m.cfg.PublicIPFunc(ctx)); net.ParseIP(candidate) != nil {
+			return candidate
+		}
+	}
 
 	ifaces, err := net.InterfaceAddrs()
 	if err != nil {
 		return ""
 	}
-	var fallbackIPv6 string
+	var privateIPv4, publicIPv6 string
 	for _, addr := range ifaces {
 		var ip net.IP
 		switch v := addr.(type) {
@@ -651,13 +656,22 @@ func (m *Manager) resolveServerIP(ctx context.Context) string {
 			continue
 		}
 		if ip4 := ip.To4(); ip4 != nil {
-			return ip4.String()
+			if !ip4.IsPrivate() && !(ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) {
+				return ip4.String()
+			}
+			if privateIPv4 == "" {
+				privateIPv4 = ip4.String()
+			}
+			continue
 		}
-		if fallbackIPv6 == "" && ip.IsGlobalUnicast() {
-			fallbackIPv6 = ip.String()
+		if publicIPv6 == "" && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			publicIPv6 = ip.String()
 		}
 	}
-	return fallbackIPv6
+	if publicIPv6 != "" {
+		return publicIPv6
+	}
+	return privateIPv4
 }
 
 // DetectStackStatus mendeteksi kesiapan stack Postfix/Dovecot/Rspamd, konfigurasi relay ter-masking, serta daftar situs yang belum memiliki email.

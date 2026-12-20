@@ -992,3 +992,98 @@ func TestCreateDomainDuplicateAndConcurrentPreservesKey(t *testing.T) {
 		t.Fatal("kunci privat DKIM domain pemenang berubah atau terhapus setelah CreateDomain duplikat")
 	}
 }
+
+func TestManagerCloudflareTunnelSyncAndPublicIPFunc(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	// 1. Pastikan PublicIPFunc diprioritaskan di atas antarmuka LAN privat
+	mgrPub := NewManager(Config{
+		Store:        st,
+		Paths:        paths,
+		Runner:       &threadSafeMockRunner{},
+		PublicIPFunc: func(context.Context) string { return "198.51.100.77" },
+	})
+	if got := mgrPub.resolveServerIP(ctx); got != "198.51.100.77" {
+		t.Fatalf("resolveServerIP harus memakai PublicIPFunc, didapat: %q", got)
+	}
+
+	// 2. Skenario Cloudflare Tunnel di server NAT/Armbian (IP privat 192.168.1.50 + CNAME *.cfargotunnel.com)
+	cfFake := &fakeCFClient{
+		zones: []cloudflare.Zone{
+			{ID: "zone-tunnel", Name: "tunnel.example"},
+		},
+		records: map[string][]cloudflare.DNSRecord{
+			"zone-tunnel": {
+				{ID: "rec-apex", Type: "CNAME", Name: "tunnel.example", Content: "abc123.cfargotunnel.com", Proxied: true},
+			},
+		},
+	}
+
+	mgrTunnel := NewManager(Config{
+		Store:     st,
+		Paths:     paths,
+		Runner:    &threadSafeMockRunner{},
+		ServerIP:  "192.168.1.50",
+		PanelPort: 1405,
+		CFClientFactory: func(context.Context) (CloudflareDNSClient, error) {
+			return cfFake, nil
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC) },
+	})
+
+	dom, _, err := mgrTunnel.CreateDomain(ctx, "tunnel.example", "", "", true)
+	if err != nil {
+		t.Fatalf("CreateDomain gagal: %v", err)
+	}
+
+	res, err := mgrTunnel.SyncDomainToCloudflare(ctx, dom.ID)
+	if err != nil {
+		t.Fatalf("SyncDomainToCloudflare mode Tunnel gagal: %v", err)
+	}
+	if res.TunnelTarget != "abc123.cfargotunnel.com" {
+		t.Fatalf("TunnelTarget salah: %q", res.TunnelTarget)
+	}
+
+	var foundWebmailCNAME, foundPrivateA bool
+	for _, saved := range cfFake.saved {
+		if saved.Name == "webmail.tunnel.example" && saved.Type == "CNAME" && saved.Content == "abc123.cfargotunnel.com" && saved.Proxied {
+			foundWebmailCNAME = true
+		}
+		if saved.Type == "A" && saved.Content == "192.168.1.50" {
+			foundPrivateA = true
+		}
+	}
+	if !foundWebmailCNAME {
+		t.Fatalf("CNAME webmail.tunnel.example -> abc123.cfargotunnel.com (Proxied) wajib dibuat, saved=%+v", cfFake.saved)
+	}
+	if foundPrivateA {
+		t.Fatalf("IP LAN privat 192.168.1.50 tidak boleh dipublikasikan sebagai record A ke Cloudflare")
+	}
+	if len(res.Warnings) < 2 {
+		t.Fatalf("peringatan panduan Public Hostname Tunnel & NAT wajib disertakan, didapat: %+v", res.Warnings)
+	}
+
+	// 3. Tanpa Cloudflare Tunnel, IP privat 192.168.1.50 harus ditolak secara eksplisit
+	cfNoTunnel := &fakeCFClient{
+		zones:   []cloudflare.Zone{{ID: "zone-nat", Name: "natonly.example"}},
+		records: map[string][]cloudflare.DNSRecord{"zone-nat": {}},
+	}
+	mgrNAT := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   &threadSafeMockRunner{},
+		ServerIP: "192.168.1.50",
+		CFClientFactory: func(context.Context) (CloudflareDNSClient, error) {
+			return cfNoTunnel, nil
+		},
+	})
+	domNAT, _, err := mgrNAT.CreateDomain(ctx, "natonly.example", "", "", true)
+	if err != nil {
+		t.Fatalf("CreateDomain natonly gagal: %v", err)
+	}
+	if _, err := mgrNAT.SyncDomainToCloudflare(ctx, domNAT.ID); err == nil || !strings.Contains(err.Error(), "IP lokal/NAT") {
+		t.Fatalf("SyncDomainToCloudflare tanpa IP publik & tanpa Tunnel wajib menolak IP privat, didapat: %v", err)
+	}
+}

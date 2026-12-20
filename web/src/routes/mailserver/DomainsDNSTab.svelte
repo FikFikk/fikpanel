@@ -1010,12 +1010,22 @@
                                 ? 'Diperbarui'
                                 : 'Tetap'}
                           </span>
-                          <span class="badge badge--warning">
-                            {it.proxied ? 'Proxied' : 'Proxy: OFF'}
+                          <span class="badge {it.proxied ? 'badge--info' : 'badge--neutral'}">
+                            {it.proxied ? 'Proxied (Tunnel)' : 'Proxy: OFF'}
                           </span>
                         </li>
                       {/each}
                     </ul>
+                  {/if}
+                  {#if cfSyncResult.warnings && cfSyncResult.warnings.length > 0}
+                    <div class="alert alert--warning" role="status">
+                      <i class="ri-alert-line" aria-hidden="true"></i>
+                      <div>
+                        {#each cfSyncResult.warnings as warn (warn)}
+                          <div>{warn}</div>
+                        {/each}
+                      </div>
+                    </div>
                   {/if}
                 </div>
                 <button

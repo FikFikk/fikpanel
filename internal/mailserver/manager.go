@@ -70,11 +70,13 @@ type CloudflareSyncItem struct {
 
 // CloudflareSyncResult merangkum hasil sinkronisasi seluruh record DNS email domain ke Cloudflare.
 type CloudflareSyncResult struct {
-	ZoneID   string               `json:"zone_id"`
-	ZoneName string               `json:"zone_name"`
-	Created  int                  `json:"created"`
-	Updated  int                  `json:"updated"`
-	Items    []CloudflareSyncItem `json:"items"`
+	ZoneID       string               `json:"zone_id"`
+	ZoneName     string               `json:"zone_name"`
+	TunnelTarget string               `json:"tunnel_target,omitempty"`
+	Created      int                  `json:"created"`
+	Updated      int                  `json:"updated"`
+	Items        []CloudflareSyncItem `json:"items"`
+	Warnings     []string             `json:"warnings,omitempty"`
 }
 
 // MailboxWithUsage melengkapi metadata mailbox dengan pemakaian ruang disk Maildir aktual dalam byte.
@@ -93,6 +95,7 @@ type Config struct {
 	Port25Probe     Port25Prober
 	PanelPort       int
 	ServerIP        string
+	PublicIPFunc    func(ctx context.Context) string
 	LocalIMAPHost   string
 	LocalIMAPPort   int
 	LocalIMAPSec    mail.Security
@@ -804,7 +807,45 @@ func matchCloudflareRecord(existing []cloudflare.DNSRecord, domain string, spec 
 	return cloudflare.DNSRecord{}, false
 }
 
-// SyncDomainToCloudflare melakukan upsert seluruh record DNS email domain ke Cloudflare dengan proxied wajib false.
+// isPublicRoutableIP memeriksa apakah string alamat IP adalah IP publik non-privat yang layak dipublikasikan ke DNS.
+func isPublicRoutableIP(raw string) bool {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return false
+	}
+	return true
+}
+
+// detectCloudflareTunnelTarget mencari target CNAME Cloudflare Tunnel (*.cfargotunnel.com) pada record zona yang sudah ada.
+func detectCloudflareTunnelTarget(existing []cloudflare.DNSRecord, domain string) string {
+	apex := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	var fallback string
+	for _, rec := range existing {
+		if !strings.EqualFold(strings.TrimSpace(rec.Type), "CNAME") {
+			continue
+		}
+		target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Content), "."))
+		if !strings.HasSuffix(target, ".cfargotunnel.com") {
+			continue
+		}
+		recName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Name), "."))
+		if recName == apex || recName == "@" {
+			return target
+		}
+		if fallback == "" {
+			fallback = target
+		}
+	}
+	return fallback
+}
+
+// SyncDomainToCloudflare melakukan upsert seluruh record DNS email domain ke Cloudflare (termasuk dukungan CNAME Cloudflare Tunnel untuk webmail).
 func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (CloudflareSyncResult, error) {
 	var result CloudflareSyncResult
 	if err := m.requireStore(); err != nil {
@@ -820,9 +861,7 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 	}
 
 	serverIP := m.resolveServerIP(ctx)
-	if net.ParseIP(serverIP) == nil {
-		return result, errors.New("alamat IP server belum diketahui untuk sinkronisasi DNS Cloudflare")
-	}
+	publicIPOK := isPublicRoutableIP(serverIP)
 
 	cf, err := m.cfg.CFClientFactory(ctx)
 	if err != nil {
@@ -853,27 +892,64 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 		return result, fmt.Errorf("gagal membaca record DNS Cloudflare untuk %s: %w", dom.Domain, err)
 	}
 
-	specs := m.buildDomainRecords(dom, serverIP)
+	tunnelTarget := detectCloudflareTunnelTarget(existing, dom.Domain)
+	if !publicIPOK && tunnelTarget == "" {
+		if serverIP == "" {
+			return result, errors.New("IP publik server belum terdeteksi untuk sinkronisasi DNS Cloudflare; atur FIKPANEL_PUBLIC_IP atau hubungkan Cloudflare Tunnel")
+		}
+		return result, fmt.Errorf("IP publik server belum terdeteksi (terdeteksi IP lokal/NAT %s); atur FIKPANEL_PUBLIC_IP atau gunakan Cloudflare Tunnel", serverIP)
+	}
+
+	effectiveIP := ""
+	if publicIPOK {
+		effectiveIP = serverIP
+	}
+
+	specs := m.buildDomainRecords(dom, effectiveIP)
 	result.ZoneID = matchedZone.ID
 	result.ZoneName = matchedZone.Name
+	result.TunnelTarget = tunnelTarget
 	result.Items = make([]CloudflareSyncItem, 0, len(specs))
+
+	webmailFQDN := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(dom.WebmailHostname), "."))
 
 	for _, spec := range specs {
 		targetType := strings.ToUpper(spec.Type)
 		recName := strings.ToLower(strings.TrimSuffix(spec.FQDN, "."))
-		// Seluruh record A email/webmail wajib DNS Only (non-proxied) agar SMTP/IMAP/certbot tidak terganggu.
+		content := spec.Value
+		// Seluruh record A email/webmail non-tunnel wajib DNS Only (non-proxied) agar SMTP/IMAP/certbot tidak terganggu.
 		proxied := false
+
+		// Bila Cloudflare Tunnel terdeteksi, arahkan subdomain webmail sebagai CNAME Proxied ke target tunnel.
+		if tunnelTarget != "" && dom.WebmailEnabled && targetType == "A" && strings.EqualFold(recName, webmailFQDN) {
+			targetType = "CNAME"
+			content = tunnelTarget
+			proxied = true
+			spec.Type = "CNAME"
+			spec.Value = tunnelTarget
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				"Cloudflare Tunnel terdeteksi (%s): CNAME %s (Proxied) telah disiapkan. Tambahkan Public Hostname %s -> http://127.0.0.1:%d di Cloudflare Zero Trust Tunnel jika belum terdaftar.",
+				tunnelTarget, recName, recName, m.cfg.PanelPort,
+			))
+		} else if targetType == "A" && !publicIPOK {
+			// Jangan menuliskan IP LAN/NAT privat ke DNS publik.
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				"Record A %s dilewati karena server berada di balik NAT/IP lokal (%s); gunakan IP publik VPS atau SMTP Relay Host untuk email keluar.",
+				recName, serverIP,
+			))
+			continue
+		}
 
 		match, found := matchCloudflareRecord(existing, dom.Domain, spec)
 		item := CloudflareSyncItem{
 			Type:    targetType,
 			Name:    recName,
-			Content: spec.Value,
+			Content: content,
 			Proxied: proxied,
 		}
 
 		if found {
-			sameContent := strings.Trim(strings.TrimSpace(match.Content), "\"") == strings.Trim(strings.TrimSpace(spec.Value), "\"")
+			sameContent := strings.Trim(strings.TrimSpace(match.Content), "\"") == strings.Trim(strings.TrimSpace(content), "\"")
 			sameProxied := (targetType != "A" && targetType != "AAAA" && targetType != "CNAME") || match.Proxied == proxied
 			samePriority := targetType != "MX" || match.Priority == spec.Priority
 			if sameContent && sameProxied && samePriority {
@@ -886,7 +962,7 @@ func (m *Manager) SyncDomainToCloudflare(ctx context.Context, id int64) (Cloudfl
 		input := cloudflare.DNSRecordInput{
 			Type:     targetType,
 			Name:     recName,
-			Content:  spec.Value,
+			Content:  content,
 			Proxied:  proxied,
 			TTL:      1,
 			Priority: spec.Priority,

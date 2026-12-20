@@ -102,9 +102,11 @@
   let deletingAliasId = $state<number | null>(null);
   let aliasErrors = $state<{ source?: string; destination?: string }>({});
 
-  // Status indikator tombol salin
+  // Status indikator tombol salin & sinkronisasi cepat DNS Cloudflare dari banner
   let copiedKey = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncingCloudflare = $state(false);
+  let cfBannerWarnings = $state<string[]>([]);
 
   const selectedDomain = $derived(domains.find((d) => d.id === selectedDomainId) ?? null);
   const existingDomainSet = $derived(new Set(domains.map((d) => d.domain.toLowerCase())));
@@ -156,6 +158,7 @@
       listError = '';
       createErrors = {};
       aliasErrors = {};
+      cfBannerWarnings = [];
       void fetchMailboxes(dom.id);
     }
   });
@@ -352,7 +355,16 @@
         webmail_enabled: true,
       });
       if (destroyed) return;
-      toast.success(`Domain email ${res.domain.domain} berhasil diaktifkan.`);
+      cfBannerWarnings = res.warnings ?? [];
+      if (res.cf_sync) {
+        toast.success(
+          `Domain ${res.domain.domain} aktif & ${res.cf_sync.created + res.cf_sync.updated} record DNS disinkronkan ke Cloudflare.`
+        );
+      } else {
+        toast.success(
+          `Domain ${res.domain.domain} aktif. Jalankan Sinkronkan DNS Cloudflare atau buka /webmail/ langsung.`
+        );
+      }
       onDomainsChanged();
       onSelectDomain(res.domain.id);
     } catch (err) {
@@ -361,6 +373,27 @@
       }
     } finally {
       if (!destroyed) activatingDomain = false;
+    }
+  }
+
+  async function handleQuickSyncCloudflare() {
+    const target = selectedDomain;
+    if (!target || syncingCloudflare) return;
+    syncingCloudflare = true;
+    try {
+      const res = await mailserverApi.syncCloudflare(target.id);
+      if (destroyed || selectedDomainId !== target.id) return;
+      cfBannerWarnings = res.result.warnings ?? [];
+      toast.success(
+        `DNS ${res.result.zone_name} tersinkron: ${res.result.created} dibuat, ${res.result.updated} diperbarui.`
+      );
+      onDomainsChanged();
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(extractError(err, 'Gagal menyinkronkan DNS ke Cloudflare.'));
+      }
+    } finally {
+      if (!destroyed) syncingCloudflare = false;
     }
   }
 
@@ -941,6 +974,32 @@
         </span>
 
         <div class="mb-webmail-urls">
+          <!-- Jalur /webmail/ di origin panel selalu siap dibuka langsung tanpa menunggu propagasi DNS/TLS -->
+          <div class="mb-url-group">
+            <a
+              href="/webmail/"
+              class="btn btn--primary btn--xs"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Buka portal Webmail sekarang melalui origin panel"
+            >
+              <i class="ri-mail-open-line" aria-hidden="true"></i>
+              <span>Buka Webmail (/webmail/)</span>
+            </a>
+            <button
+              type="button"
+              class="btn btn--ghost btn--xs"
+              onclick={() => handleCopy('wm-fallback', webmailFallbackUrl, 'URL Webmail panel')}
+              aria-label="Salin URL Webmail panel"
+              title="Salin URL Webmail panel"
+            >
+              <i
+                class={copiedKey === 'wm-fallback' ? 'ri-check-line' : 'ri-file-copy-line'}
+                aria-hidden="true"
+              ></i>
+            </button>
+          </div>
+
           {#if selectedDomain.webmail_enabled && webmailDomainUrl}
             <div class="mb-url-group">
               <a
@@ -948,6 +1007,7 @@
                 class="mb-url-chip"
                 target="_blank"
                 rel="noopener noreferrer"
+                title="Subdomain webmail khusus (memerlukan record DNS A/CNAME aktif)"
               >
                 <i class="ri-external-link-line" aria-hidden="true"></i>
                 <span>{webmailDomainUrl}</span>
@@ -955,7 +1015,7 @@
               <button
                 type="button"
                 class="btn btn--ghost btn--xs"
-                onclick={() => handleCopy('wm-url', webmailDomainUrl, 'URL Webmail')}
+                onclick={() => handleCopy('wm-url', webmailDomainUrl, 'URL Webmail domain')}
                 aria-label="Salin URL Webmail domain"
                 title="Salin URL Webmail domain"
               >
@@ -964,41 +1024,44 @@
                   aria-hidden="true"
                 ></i>
               </button>
+              <button
+                type="button"
+                class="btn btn--secondary btn--xs"
+                onclick={handleQuickSyncCloudflare}
+                disabled={syncingCloudflare}
+                title="Buat/perbarui record DNS webmail dan email otomatis di Cloudflare"
+              >
+                {#if syncingCloudflare}
+                  <span class="spinner" aria-hidden="true"></span>
+                  <span>Menyinkronkan...</span>
+                {:else}
+                  <i class="ri-cloud-line" aria-hidden="true"></i>
+                  <span>Sync DNS Cloudflare</span>
+                {/if}
+              </button>
             </div>
           {/if}
-
-          <div class="mb-url-group">
-            <a
-              href="/webmail/"
-              class="mb-url-chip"
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Jalur fallback lokal melalui origin panel"
-            >
-              <i class="ri-links-line" aria-hidden="true"></i>
-              <span>/webmail/</span>
-            </a>
-            <button
-              type="button"
-              class="btn btn--ghost btn--xs"
-              onclick={() => handleCopy('wm-fallback', webmailFallbackUrl, 'URL Webmail fallback')}
-              aria-label="Salin URL Webmail fallback"
-              title="Salin URL Webmail fallback"
-            >
-              <i
-                class={copiedKey === 'wm-fallback' ? 'ri-check-line' : 'ri-file-copy-line'}
-                aria-hidden="true"
-              ></i>
-            </button>
-          </div>
         </div>
       </div>
 
       {#if selectedDomain.webmail_enabled && !selectedDomain.tls_enabled}
         <span class="field__hint">
-          TLS belum terbit; tombol <strong>Buka Webmail</strong> memakai <code>/webmail/</code> agar
-          bebas galat SSL.
+          Jika <code>{selectedDomain.webmail_hostname || `webmail.${selectedDomain.domain}`}</code>
+          menampilkan NXDOMAIN, klik <strong>Sync DNS Cloudflare</strong> (atau tambahkan CNAME/A
+          subdomain) — selama DNS belum aktif, klik <strong>Buka Webmail (/webmail/)</strong> di atas
+          agar langsung terbuka.
         </span>
+      {/if}
+
+      {#if cfBannerWarnings.length > 0}
+        <div class="alert alert--warning" role="status">
+          <i class="ri-information-line" aria-hidden="true"></i>
+          <div>
+            {#each cfBannerWarnings as warn (warn)}
+              <div>{warn}</div>
+            {/each}
+          </div>
+        </div>
       {/if}
     </section>
 

@@ -149,6 +149,7 @@ export interface CreateMailDomainResponse {
   domain: MailDomain;
   records: DNSRecordSpec[];
   warnings: string[];
+  cf_sync?: CloudflareSyncResult;
 }
 
 export interface DomainDNSResponse {
@@ -193,9 +194,11 @@ export interface CloudflareSyncItem {
 export interface CloudflareSyncResult {
   zone_id: string;
   zone_name: string;
+  tunnel_target?: string;
   created: number;
   updated: number;
   items: CloudflareSyncItem[];
+  warnings?: string[];
 }
 
 export interface SyncCloudflareResponse {

@@ -146,7 +146,7 @@ func (s *Server) TLSEnabled() bool { return s.certs != nil }
 // Version mengembalikan versi biner server aktif
 func (s *Server) Version() string {
 	if s.version == "" {
-		return "0.9.0"
+		return "0.9.1"
 	}
 	return s.version
 }
@@ -197,10 +197,21 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 		return nil, fmt.Errorf("gagal inisialisasi webmail: %w", err)
 	}
 	srv.mail = mailSvc
+	srv.sites = sites.NewManager(sites.DefaultPaths(), srv.nginx, s)
 	srv.mailSrv = mailserver.NewManager(mailserver.Config{
 		Store:     s,
 		MailSvc:   srv.mail,
 		PanelPort: port,
+		PublicIPFunc: func(ctx context.Context) string {
+			if srv.sites == nil {
+				return ""
+			}
+			ips := srv.sites.ServerIPs(ctx)
+			if len(ips) > 0 {
+				return ips[0]
+			}
+			return ""
+		},
 		CFClientFactory: func(_ context.Context) (mailserver.CloudflareDNSClient, error) {
 			if srv.cloudflare == nil {
 				return nil, errors.New("klien Cloudflare belum diinisialisasi")
@@ -214,7 +225,6 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 	srv.initDockerPersistence()
 	// Migrasikan kredensial SSH plaintext lawas ke AES-256-GCM secara transparan di awal
 	_ = srv.termSecrets.MigratePlaintextServers(srv.bgCtx)
-	srv.sites = sites.NewManager(sites.DefaultPaths(), srv.nginx, s)
 	srv.ai = ai.NewClient(s, m, srv.nginx)
 	srv.initMCPServers()
 

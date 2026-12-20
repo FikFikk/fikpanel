@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"fikpanel/internal/mail"
 	"fikpanel/internal/mailserver"
@@ -437,20 +439,41 @@ func (s *Server) handleMailServerCreateDomain(w http.ResponseWriter, r *http.Req
 	}
 
 	warnings := []string{}
+	// Upayakan sinkronisasi DNS Cloudflare otomatis secara best-effort agar subdomain webmail.<domain> langsung terbit.
+	var cfSyncPtr *mailserver.CloudflareSyncResult
+	syncCtx, syncCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	cfRes, cfErr := s.mailSrv.SyncDomainToCloudflare(syncCtx, dom.ID)
+	syncCancel()
+	if cfErr == nil {
+		cfSyncPtr = &cfRes
+		warnings = append(warnings, cfRes.Warnings...)
+		s.recordMailServerAudit(r, "mailserver.dns.sync_cloudflare", dom.Domain, true,
+			fmt.Sprintf("Sinkronisasi DNS Cloudflare otomatis saat aktivasi domain (created=%d, updated=%d)", cfRes.Created, cfRes.Updated))
+	} else {
+		warnings = append(warnings, fmt.Sprintf(
+			"DNS %s belum disinkronkan otomatis ke Cloudflare (%s). Buka tab Domain & DNS untuk sinkronisasi DNS, atau akses webmail langsung lewat /webmail/.",
+			dom.WebmailHostname, cfErr.Error(),
+		))
+	}
+
 	if !s.mailSrv.GetStatus(r.Context(), false).Ready {
 		warnings = append(warnings, "Stack mail server belum terpasang atau belum aktif; jalankan instalasi agar email dapat dikirim dan diterima.")
 	}
-	if !dom.TLSEnabled {
+	if !dom.TLSEnabled && (cfSyncPtr == nil || cfSyncPtr.TunnelTarget == "") {
 		warnings = append(warnings, "Sertifikat TLS belum diterbitkan; arahkan record DNS terlebih dahulu lalu jalankan penerbitan TLS.")
 	}
 
 	s.recordMailServerAudit(r, "mailserver.domain.create", dom.Domain, true, "Domain email ditambahkan (selector "+dom.DKIMSelector+")")
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"ok":       true,
 		"domain":   toMailDomainDTO(dom),
 		"records":  recs,
 		"warnings": warnings,
-	})
+	}
+	if cfSyncPtr != nil {
+		resp["cf_sync"] = cfSyncPtr
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 // handleMailServerDeleteDomain menghapus domain email beserta opsi pembersihan direktori Maildir.
@@ -678,6 +701,7 @@ func (s *Server) handleMailServerSyncCloudflare(w http.ResponseWriter, r *http.R
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": msg})
 		case strings.Contains(msg, "belum dikonfigurasi"),
 			strings.Contains(msg, "belum diketahui"),
+			strings.Contains(msg, "belum terdeteksi"),
 			strings.Contains(msg, "API Token Cloudflare"):
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 		case strings.Contains(msg, "gagal membaca daftar zona"),
