@@ -297,6 +297,9 @@ func TestSyncMailMapsFull(t *testing.T) {
 	}
 
 	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(paths.MailConfigDir); err != nil || fi.Mode().Perm() != 0755 {
+			t.Fatalf("izin direktori MailConfigDir harus 0755 agar daemon non-root bisa melintasinya, didapat: %v err=%v", fi.Mode().Perm(), err)
+		}
 		if fi, err := os.Stat(filepath.Join(paths.MailConfigDir, "sasl_passwd")); err != nil || fi.Mode().Perm() != 0600 {
 			t.Fatalf("izin sasl_passwd harus 0600, didapat: %v err=%v", fi.Mode().Perm(), err)
 		}
@@ -597,6 +600,14 @@ func TestConfigGenerators(t *testing.T) {
 		"unix_listener /var/spool/postfix/private/auth",
 		"ssl = required",
 		"ssl_min_protocol = TLSv1.2",
+		"ssl_cert = </etc/fikpanel/mail/mail-default.pem",
+		"ssl_key = </etc/fikpanel/mail/mail-default.key",
+		"inet_listener imaps {",
+		"port = 993",
+		"namespace inbox {",
+		"special_use = \\Sent",
+		"special_use = \\Drafts",
+		"special_use = \\Trash",
 		"local_name mail.b.example {",
 		"ssl_cert = </etc/letsencrypt/live/mail.b.example/fullchain.pem",
 		"ssl_key = </etc/letsencrypt/live/mail.b.example/privkey.pem",

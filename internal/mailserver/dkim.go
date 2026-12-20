@@ -119,6 +119,10 @@ func WriteDKIMPrivateKey(path string, pemBytes []byte) error {
 		return fmt.Errorf("gagal memindahkan berkas kunci privat DKIM ke lokasi akhir: %w", err)
 	}
 
+	// Pastikan daemon Rspamd (_rspamd/rspamd) dapat membaca direktori dan kunci privat DKIM 0640 pada Linux.
+	chownToAnyGroup(dir, "_rspamd", "rspamd")
+	chownToAnyGroup(path, "_rspamd", "rspamd")
+
 	cleanup = false
 	return nil
 }

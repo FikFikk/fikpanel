@@ -7,14 +7,16 @@ export const WEBMAIL_UNAUTHORIZED_EVENT = 'fikpanel:webmail:unauthorized';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const WEBMAIL_API_PREFIX = '/webmail/api/';
 
-/** Error terstruktur portal webmail agar UI dapat membedakan status HTTP (401/422/429/dll.). */
+/** Error terstruktur portal webmail agar UI dapat membedakan status HTTP (401/422/429/503) dan kode diagnostik. */
 export class WebmailApiError extends Error {
   readonly status: number;
+  readonly code: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code = '') {
     super(message);
     this.name = 'WebmailApiError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -184,16 +186,18 @@ async function webmailFetch<T = any>(endpoint: string, options: WebmailFetchOpti
 
   if (!res.ok) {
     let errMsg = `Permintaan gagal (HTTP ${res.status})`;
+    let errCode = '';
     try {
       const data = await res.json();
       if (data && typeof data.error === 'string') errMsg = data.error;
+      if (data && typeof data.code === 'string') errCode = data.code;
     } catch {
       // Abaikan bila body error bukan JSON
     }
     if (res.status === 401 && !endpoint.startsWith('/webmail/api/auth/login') && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent(WEBMAIL_UNAUTHORIZED_EVENT, { detail: errMsg }));
     }
-    throw new WebmailApiError(errMsg, res.status);
+    throw new WebmailApiError(errMsg, res.status, errCode);
   }
 
   if (res.status === 204) return undefined as T;

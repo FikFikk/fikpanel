@@ -1102,3 +1102,57 @@ func TestManagerCloudflareTunnelSyncAndPublicIPFunc(t *testing.T) {
 		t.Fatalf("SyncDomainToCloudflare tanpa IP publik & tanpa Tunnel wajib menolak IP privat, didapat: %v", err)
 	}
 }
+
+func TestDiagnoseLocalIMAPAndDefaultMailTLS(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	// 1. EnsureDefaultMailTLS harus membangkitkan cert & key fallback yang valid dan idempoten.
+	if err := EnsureDefaultMailTLS(paths); err != nil {
+		t.Fatalf("EnsureDefaultMailTLS gagal: %v", err)
+	}
+	certPath := filepath.Join(paths.MailConfigDir, "mail-default.pem")
+	keyPath := filepath.Join(paths.MailConfigDir, "mail-default.key")
+	if notAfter, err := readCertNotAfter(certPath); err != nil || notAfter.Before(time.Now().AddDate(5, 0, 0)) {
+		t.Fatalf("sertifikat TLS fallback tidak valid: notAfter=%v err=%v", notAfter, err)
+	}
+	if !isReadableFile(keyPath) {
+		t.Fatal("berkas kunci privat TLS fallback tidak ditemukan")
+	}
+
+	// 2. Uji tiga status diagnostik Dovecot: belum terpasang, tidak aktif, dan aktif namun tidak merespons.
+	cases := []struct {
+		name      string
+		systemctl string
+		wantCode  string
+	}{
+		{name: "dovecot tidak terpasang", systemctl: "", wantCode: "imap_not_installed"},
+		{name: "dovecot mati", systemctl: "inactive\n", wantCode: "imap_stopped"},
+		{name: "dovecot aktif namun port gagal", systemctl: "active\n", wantCode: "imap_unavailable"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &threadSafeMockRunner{
+				fn: func(name string, args ...string) ([]byte, error) {
+					if name == "systemctl" && len(args) == 2 && args[0] == "is-active" && args[1] == "dovecot" {
+						if tc.systemctl == "" {
+							return []byte("unknown\n"), errors.New("exit status 4")
+						}
+						if tc.systemctl != "active\n" {
+							return []byte(tc.systemctl), errors.New("exit status 3")
+						}
+						return []byte(tc.systemctl), nil
+					}
+					return nil, nil
+				},
+			}
+			mgr := NewManager(Config{Store: st, Paths: paths, Runner: runner})
+			code, msg := mgr.DiagnoseLocalIMAP(ctx)
+			if code != tc.wantCode || strings.TrimSpace(msg) == "" {
+				t.Fatalf("DiagnoseLocalIMAP(%s): dapat code=%q msg=%q, mau code=%q", tc.name, code, msg, tc.wantCode)
+			}
+		})
+	}
+}

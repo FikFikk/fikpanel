@@ -487,6 +487,31 @@ func (s *Server) handleWebmailUpdateProfile(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// writeWebmailError memetakan error IMAP/SMTP portal webmail ke respons JSON yang tidak ditimpa reverse proxy/Cloudflare.
+// Status 503 dipakai alih-alih 502 untuk ErrUnavailable agar pesan diagnostik JSON selalu diterima oleh browser klien.
+func (s *Server) writeWebmailError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, mail.ErrUnavailable):
+		log.Printf("webmail portal [%s %s]: %v", r.Method, r.URL.Path, err)
+		code, msg := "imap_unavailable", "Server IMAP lokal tidak dapat dihubungi."
+		if s.mailSrv != nil {
+			code, msg = s.mailSrv.DiagnoseLocalIMAP(r.Context())
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": msg,
+			"code":  code,
+		})
+	case errors.Is(err, mail.ErrAuthFailed):
+		log.Printf("webmail portal [%s %s]: autentikasi IMAP ditolak: %v", r.Method, r.URL.Path, err)
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error": "Autentikasi IMAP ditolak oleh Dovecot — sinkronkan ulang akun atau periksa izin /etc/fikpanel/mail di FikPanel.",
+			"code":  "imap_auth_failed",
+		})
+	default:
+		writeMailError(w, err)
+	}
+}
+
 // handleWebmailListFolders mengambil daftar folder IMAP mailbox beserta jumlah pesan dan belum dibaca
 func (s *Server) handleWebmailListFolders(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.webmailRequirePrincipal(w, r)
@@ -495,7 +520,7 @@ func (s *Server) handleWebmailListFolders(w http.ResponseWriter, r *http.Request
 	}
 	folders, err := s.mail.Folders(r.Context(), s.webmailAccount(p))
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"folders": folders})
@@ -511,12 +536,12 @@ func (s *Server) handleWebmailCreateFolder(w http.ResponseWriter, r *http.Reques
 		Name string `json:"name"`
 	}
 	if err := readMailJSON(w, r, &in); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	name, err := s.mail.CreateFolder(r.Context(), s.webmailAccount(p), in.Name)
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "name": name})
@@ -534,13 +559,13 @@ func (s *Server) handleWebmailDeleteFolder(w http.ResponseWriter, r *http.Reques
 			Name string `json:"name"`
 		}
 		if err := readMailJSON(w, r, &in); err != nil {
-			writeMailError(w, err)
+			s.writeWebmailError(w, r, err)
 			return
 		}
 		name = strings.TrimSpace(in.Name)
 	}
 	if err := s.mail.DeleteFolder(r.Context(), s.webmailAccount(p), name); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -573,7 +598,7 @@ func (s *Server) handleWebmailListMessages(w http.ResponseWriter, r *http.Reques
 		Limit:       limit,
 	})
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
@@ -587,7 +612,7 @@ func (s *Server) handleWebmailGetMessage(w http.ResponseWriter, r *http.Request)
 	}
 	uid, err := parseMailUID(r.PathValue("uid"))
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	q := r.URL.Query()
@@ -603,7 +628,7 @@ func (s *Server) handleWebmailGetMessage(w http.ResponseWriter, r *http.Request)
 		Images:   mode,
 	})
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	// Arahkan proxy gambar remote ke rute portal webmail terisolasi agar kompatibel dengan vhost webmail.<domain>
@@ -634,14 +659,14 @@ func (s *Server) handleWebmailSend(w http.ResponseWriter, r *http.Request) {
 	}()
 	req, err := parseComposeRequest(w, r)
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	req.SaveSent = true
 	res, err := s.mail.Send(r.Context(), s.webmailAccount(p), req)
 	if err != nil {
 		_ = s.store.RecordAudit(r.Context(), "user", "webmail.send", p.Mailbox.Email, false, "Pengiriman email webmail gagal", nil)
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	n := len(req.Out.To) + len(req.Out.Cc) + len(req.Out.Bcc)
@@ -665,12 +690,12 @@ func (s *Server) handleWebmailSaveDraft(w http.ResponseWriter, r *http.Request) 
 	}()
 	req, err := parseComposeRequest(w, r)
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	uid, err := s.mail.SaveDraft(r.Context(), s.webmailAccount(p), req)
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
@@ -684,21 +709,21 @@ func (s *Server) handleWebmailFlags(w http.ResponseWriter, r *http.Request) {
 	}
 	var in mailBatchInput
 	if err := readMailJSON(w, r, &in); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	add, err := mail.ParseFlags(in.Add)
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	remove, err := mail.ParseFlags(in.Remove)
 	if err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	if err := s.mail.SetFlags(r.Context(), s.webmailAccount(p), in.Folder, in.UIDs, add, remove); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -712,11 +737,11 @@ func (s *Server) handleWebmailMove(w http.ResponseWriter, r *http.Request) {
 	}
 	var in mailBatchInput
 	if err := readMailJSON(w, r, &in); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	if err := s.mail.Move(r.Context(), s.webmailAccount(p), in.Folder, in.UIDs, in.Target); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -730,11 +755,11 @@ func (s *Server) handleWebmailDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	var in mailBatchInput
 	if err := readMailJSON(w, r, &in); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	if err := s.mail.Delete(r.Context(), s.webmailAccount(p), in.Folder, in.UIDs, in.Permanent); err != nil {
-		writeMailError(w, err)
+		s.writeWebmailError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

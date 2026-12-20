@@ -13,16 +13,22 @@
     domains: MailDomain[];
     availableSiteDomains: string[];
     selectedDomainId: number;
+    stackInstalled?: boolean;
+    stackReady?: boolean;
     onSelectDomain: (id: number) => void;
     onDomainsChanged: () => void;
+    onOpenStackTab?: () => void;
   }
 
   let {
     domains,
     availableSiteDomains,
     selectedDomainId,
+    stackInstalled = true,
+    stackReady = true,
     onSelectDomain,
     onDomainsChanged,
+    onOpenStackTab,
   }: Props = $props();
 
   const QUOTA_PRESETS = [
@@ -652,6 +658,32 @@
 </script>
 
 <div class="pg-mailserver-mailboxes">
+  {#if !stackReady}
+    <div class="alert alert--warning" role="alert">
+      <i class="ri-server-line" aria-hidden="true"></i>
+      <div>
+        <strong>
+          {stackInstalled ? 'Layanan Mail Server Belum Aktif' : 'Stack Mail Server Belum Terpasang'}
+        </strong>
+        <p>
+          {stackInstalled
+            ? 'Sebagian layanan Postfix/Dovecot/Rspamd sedang tidak aktif. Webmail tidak dapat memuat kotak masuk hingga Dovecot IMAP berjalan.'
+            : 'Postfix, Dovecot, dan Rspamd belum terpasang di server ini. Anda tetap dapat menyiapkan domain dan akun email sekarang, tetapi Webmail baru bisa memuat kotak masuk setelah stack dipasang.'}
+        </p>
+      </div>
+      {#if onOpenStackTab}
+        <button
+          type="button"
+          class="btn btn--primary btn--sm"
+          onclick={onOpenStackTab}
+        >
+          <i class="ri-download-cloud-2-line" aria-hidden="true"></i>
+          <span>{stackInstalled ? 'Cek Status Stack' : 'Pasang Stack Mail Server'}</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   <!-- Toolbar pemilihan domain aktif -->
   <div class="mb-toolbar">
     <div class="mb-filter-group">

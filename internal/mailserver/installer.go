@@ -3,10 +3,16 @@ package mailserver
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -404,9 +410,11 @@ func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 		m.installer.finish(taskID, "failed", fmt.Sprintf("gagal membuat direktori penyimpanan vmail: %v", err))
 		return
 	}
-	if err := runInstallCmd(ctx, runner, nil, logLine, "chown", "5000:5000", m.cfg.Paths.VmailRoot); err != nil {
+	// Gunakan chown rekursif agar mailbox yang sempat dibuat sebelum instalasi stack ikut dimiliki vmail (5000:5000).
+	if err := runInstallCmd(ctx, runner, nil, logLine, "chown", "-R", "5000:5000", m.cfg.Paths.VmailRoot); err != nil {
 		logLine(fmt.Sprintf("Peringatan: kepemilikan direktori vmail belum dapat diperbarui: %v", err))
 	}
+	chownVmailRecursive(m.cfg.Paths.VmailRoot)
 
 	// 2. Pasang paket Debian/Ubuntu secara non-interaktif dengan koordinasi aptLock opsional.
 	logLine("[2/7] Memperbarui indeks paket dan memasang postfix, dovecot-imapd, dovecot-lmtpd, rspamd...")
@@ -508,8 +516,74 @@ func (m *Manager) resolveMailHostname(ctx context.Context) string {
 	return "mail.localdomain.local"
 }
 
+// EnsureDefaultMailTLS membangkitkan sertifikat self-signed fallback (ECDSA P-256, 10 tahun) bila belum tersedia
+// agar Dovecot (993) dan Postfix submission (587) selalu dapat memulai TLS meski Let's Encrypt atau ssl-cert belum ada.
+func EnsureDefaultMailTLS(paths OSPaths) error {
+	certPath := filepath.Join(paths.MailConfigDir, "mail-default.pem")
+	keyPath := filepath.Join(paths.MailConfigDir, "mail-default.key")
+	if err := os.MkdirAll(paths.MailConfigDir, 0755); err != nil {
+		return fmt.Errorf("gagal membuat direktori konfigurasi mail: %w", err)
+	}
+	_ = chmodIfExists(paths.MailConfigDir, 0755)
+
+	if isReadableFile(certPath) && isReadableFile(keyPath) {
+		chownToAnyGroup(keyPath, "dovecot")
+		return nil
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("gagal membangkitkan kunci TLS fallback mail server: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return fmt.Errorf("gagal membangkitkan nomor seri sertifikat TLS fallback: %w", err)
+	}
+
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   "localhost",
+			Organization: []string{"FikPanel Mail Server"},
+		},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return fmt.Errorf("gagal membuat sertifikat TLS fallback mail server: %w", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return fmt.Errorf("gagal mengenkode kunci privat TLS fallback mail server: %w", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	if err := WriteFileAtomic(certPath, certPEM, 0644); err != nil {
+		return fmt.Errorf("gagal menulis sertifikat TLS fallback mail server: %w", err)
+	}
+	if err := WriteFileAtomic(keyPath, keyPEM, 0640); err != nil {
+		return fmt.Errorf("gagal menulis kunci privat TLS fallback mail server: %w", err)
+	}
+	chownToAnyGroup(keyPath, "dovecot")
+	return nil
+}
+
 // writeStackConfigs menulis seluruh berkas konfigurasi Postfix, Dovecot, Rspamd, dan Fail2ban secara atomik.
 func (m *Manager) writeStackConfigs(ctx context.Context) error {
+	if err := EnsureDefaultMailTLS(m.cfg.Paths); err != nil {
+		return err
+	}
+
 	domains, err := m.cfg.Store.ListMailDomains(ctx)
 	if err != nil {
 		return fmt.Errorf("gagal membaca daftar domain email: %w", err)
@@ -546,6 +620,14 @@ func (m *Manager) writeStackConfigs(ctx context.Context) error {
 
 	if err := os.MkdirAll(m.cfg.Paths.RspamdDKIMDir, 0750); err != nil {
 		return fmt.Errorf("gagal membuat direktori kunci DKIM Rspamd: %w", err)
+	}
+	chownToAnyGroup(m.cfg.Paths.RspamdDKIMDir, "_rspamd", "rspamd")
+	if entries, rerr := os.ReadDir(m.cfg.Paths.RspamdDKIMDir); rerr == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".key") {
+				chownToAnyGroup(filepath.Join(m.cfg.Paths.RspamdDKIMDir, e.Name()), "_rspamd", "rspamd")
+			}
+		}
 	}
 	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.RspamdLocalDir, "dkim_signing.conf"), []byte(RenderRspamdDKIMConfig(m.cfg.Paths)), 0644); err != nil {
 		return fmt.Errorf("gagal menulis dkim_signing.conf Rspamd: %w", err)

@@ -875,3 +875,59 @@ func TestWebmailHostIsolationMiddleware(t *testing.T) {
 		t.Fatalf("/webmail/api/auth/me via host webmail harus lolos ke webmail auth (401), dapat %d", recWM.Code)
 	}
 }
+
+func TestWebmailPortalIMAPUnavailableReturns503DiagnosticJSON(t *testing.T) {
+	srv, _, _, mb, cleanup := newWebmailTestFixture(t)
+	defer cleanup()
+
+	// Ambil port loopback tertutup yang pasti mengembalikan connection refused -> mail.ErrUnavailable.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("gagal mengalokasikan port uji tertutup: %v", err)
+	}
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	tmp := t.TempDir()
+	srv.mailSrv = mailserver.NewManager(mailserver.Config{
+		Store:         srv.store,
+		MailSvc:       srv.mail,
+		Runner:        &fakeMailServerRunner{},
+		Resolver:      fakeMailDNSResolver{},
+		LocalIMAPHost: "127.0.0.1",
+		LocalIMAPPort: closedPort,
+		LocalIMAPSec:  mail.SecurityNone,
+		Paths: mailserver.OSPaths{
+			MailConfigDir:  filepath.Join(tmp, "mailcfg"),
+			VmailRoot:      filepath.Join(tmp, "vmail"),
+			PostfixDir:     filepath.Join(tmp, "postfix"),
+			DovecotConfDir: filepath.Join(tmp, "dovecot"),
+			RspamdLocalDir: filepath.Join(tmp, "rspamd"),
+			RspamdDKIMDir:  filepath.Join(tmp, "dkim"),
+			Fail2banDir:    filepath.Join(tmp, "fail2ban"),
+			NginxAvailDir:  filepath.Join(tmp, "sites-available"),
+			NginxEnabDir:   filepath.Join(tmp, "sites-enabled"),
+			LetsEncryptDir: filepath.Join(tmp, "letsencrypt"),
+		},
+	})
+
+	ck := loginWebmailTest(t, srv, mb.Email, "Secret123!")
+
+	for _, path := range []string{"/webmail/api/folders", "/webmail/api/messages?folder=INBOX&limit=50"} {
+		rec := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(rec, webmailReq(http.MethodGet, path, "", ck, false))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s saat IMAP tidak tersedia harus 503 (bukan 502), dapat %d %s", path, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s respons 503 harus JSON valid: %v body=%s", path, err, rec.Body.String())
+		}
+		if body.Code == "" || body.Error == "" {
+			t.Fatalf("%s respons 503 wajib berisi code & error diagnostik, dapat %+v", path, body)
+		}
+	}
+}

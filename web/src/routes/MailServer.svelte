@@ -276,8 +276,11 @@
             {domains}
             {availableSiteDomains}
             {selectedDomainId}
+            stackInstalled={status?.installed ?? true}
+            stackReady={status?.ready ?? true}
             onSelectDomain={handleSelectDomain}
             onDomainsChanged={() => void loadAll()}
+            onOpenStackTab={() => selectTab('stack')}
           />
         {:else if activeTab === 'domains'}
           <DomainsDNSTab

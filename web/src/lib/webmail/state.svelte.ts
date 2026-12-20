@@ -13,6 +13,7 @@ import {
 import type { ComposeDraft, MailEnvelope, MailFolder, MailLiveStatus, MailMessage } from '../mail/types';
 import {
   WEBMAIL_UNAUTHORIZED_EVENT,
+  WebmailApiError,
   signatureToPlainText,
   webmailCreateFolder,
   webmailDelete,
@@ -54,6 +55,20 @@ function isAbortError(err: unknown): boolean {
 
 function errMsg(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
+}
+
+function errCode(err: unknown): string {
+  return err instanceof WebmailApiError ? err.code : '';
+}
+
+function isServiceUnavailableError(err: unknown): boolean {
+  if (!(err instanceof WebmailApiError)) return false;
+  return (
+    err.status === 503 ||
+    err.code === 'imap_not_installed' ||
+    err.code === 'imap_stopped' ||
+    err.code === 'imap_unavailable'
+  );
 }
 
 function readStoredLang(): WebmailLang {
@@ -124,6 +139,7 @@ export class WebmailState {
   loadingMore = $state(false);
   loadingMessage = $state(false);
   listError = $state('');
+  listErrorCode = $state('');
   messageError = $state('');
   liveStatus = $state<MailLiveStatus>('idle');
 
@@ -278,6 +294,7 @@ export class WebmailState {
     this.compose = { open: false, mode: 'new', draft: null };
     this.settingsOpen = false;
     this.listError = '';
+    this.listErrorCode = '';
     this.messageError = '';
     this.loadingFolders = false;
     this.loadingList = false;
@@ -526,7 +543,16 @@ export class WebmailState {
       }
     } catch (err) {
       if (!isAbortError(err) && !this.destroyed && this.authEpoch === epoch && this.authStatus === 'authenticated') {
-        toast.error(errMsg(err, this.t('Gagal memuat daftar folder.', 'Failed to load folders.')));
+        const message = errMsg(err, this.t('Gagal memuat daftar folder.', 'Failed to load folders.'));
+        // Hindari spam toast duplikat saat layanan IMAP belum aktif karena panel daftar pesan sudah menampilkan diagnostiknya.
+        if (isServiceUnavailableError(err)) {
+          if (!this.listError) {
+            this.listError = message;
+            this.listErrorCode = errCode(err);
+          }
+        } else {
+          toast.error(message);
+        }
       }
     } finally {
       if (this.authEpoch === epoch && this.foldersCtl === ctl) {
@@ -590,6 +616,7 @@ export class WebmailState {
     this.total = 0;
     this.nextCursor = 0;
     this.listError = '';
+    this.listErrorCode = '';
     this.messageError = '';
     this.loadingMessage = false;
     await this.loadMessages(true);
@@ -631,6 +658,7 @@ export class WebmailState {
       this.loadingList = true;
       this.loadingMore = false;
       this.listError = '';
+      this.listErrorCode = '';
     } else {
       this.loadingMore = true;
     }
@@ -673,6 +701,7 @@ export class WebmailState {
       if (isAbortError(err) || this.destroyed || this.authEpoch !== epoch || this.activeFolder !== folder) return;
       const message = errMsg(err, this.t('Gagal memuat daftar pesan.', 'Failed to load messages.'));
       this.listError = message;
+      this.listErrorCode = errCode(err);
       if (!reset) toast.error(message);
     } finally {
       if (this.authEpoch === epoch && this.listCtl === ctl) {

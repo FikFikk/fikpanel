@@ -136,7 +136,7 @@ func writeMailError(w http.ResponseWriter, err error) {
 	case errors.Is(err, mail.ErrRateLimited):
 		status, msg = http.StatusTooManyRequests, err.Error()
 	case errors.Is(err, mail.ErrUnavailable):
-		status, msg = http.StatusBadGateway, "server email tidak dapat dihubungi"
+		status, msg = http.StatusServiceUnavailable, "server email tidak dapat dihubungi"
 	}
 	if status >= 500 {
 		log.Printf("webmail: %v", err)

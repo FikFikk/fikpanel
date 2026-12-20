@@ -437,16 +437,47 @@ func SyncMailMaps(
 		{sniMapsPath, sniBuf.String(), 0640},
 	}
 
+	// Pastikan direktori peta dapat dilintasi daemon non-root (postfix, dovecot, _rspamd) sambil menjaga izin ketat per berkas.
+	if err := os.MkdirAll(paths.MailConfigDir, 0755); err != nil {
+		return fmt.Errorf("gagal membuat direktori konfigurasi mail %s: %w", paths.MailConfigDir, err)
+	}
+	if err := chmodIfExists(paths.MailConfigDir, 0755); err != nil {
+		return err
+	}
+
 	for _, w := range writes {
 		if err := WriteFileAtomic(w.path, []byte(w.data), w.perm); err != nil {
 			return fmt.Errorf("gagal menulis peta konfigurasi mail %s: %w", filepath.Base(w.path), err)
 		}
 	}
+	// Berikan akses baca grup dovecot pada berkas passwd-file agar proses auth Dovecot tidak mendapat Permission denied.
+	chownToAnyGroup(usersPath, "dovecot")
 
 	if masterSecretHash != "" {
 		masterLine := fmt.Sprintf("%s:%s::::::allow_nets=127.0.0.1,::1\n", MasterUserName, masterSecretHash)
 		if err := WriteFileAtomic(masterUsersPath, []byte(masterLine), 0640); err != nil {
 			return fmt.Errorf("gagal menulis berkas master-users Dovecot: %w", err)
+		}
+		chownToAnyGroup(masterUsersPath, "dovecot")
+	}
+
+	// Pastikan kunci DKIM domain aktif juga dapat dibaca oleh grup _rspamd/rspamd.
+	if paths.RspamdDKIMDir != "" {
+		chownToAnyGroup(paths.RspamdDKIMDir, "_rspamd", "rspamd")
+		for _, nd := range activeDomains {
+			if nd.raw.DKIMKeyPath != "" {
+				chownToAnyGroup(filepath.FromSlash(nd.raw.DKIMKeyPath), "_rspamd", "rspamd")
+			}
+		}
+	}
+
+	// Sinkronkan juga blok SNI Dovecot jika konfigurasi 99-fikpanel.conf sudah terpasang pada host.
+	dovecotDropIn := filepath.Join(paths.DovecotConfDir, "99-fikpanel.conf")
+	if isReadableFile(dovecotDropIn) {
+		_ = EnsureDefaultMailTLS(paths)
+		sniPairs := DiscoverSNICerts(paths, domains)
+		if err := WriteFileAtomic(dovecotDropIn, []byte(RenderDovecotConfig(paths, sniPairs)), 0644); err != nil {
+			return fmt.Errorf("gagal memperbarui konfigurasi SNI Dovecot: %w", err)
 		}
 	}
 

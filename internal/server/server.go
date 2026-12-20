@@ -146,7 +146,7 @@ func (s *Server) TLSEnabled() bool { return s.certs != nil }
 // Version mengembalikan versi biner server aktif
 func (s *Server) Version() string {
 	if s.version == "" {
-		return "0.9.2"
+		return "0.9.3"
 	}
 	return s.version
 }

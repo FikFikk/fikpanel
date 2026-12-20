@@ -49,6 +49,12 @@ func sanitizeConfigPathForTemplate(p string) string {
 	}, p)
 }
 
+// DefaultMailTLSCertPaths mengembalikan path sertifikat dan kunci privat TLS fallback lokal untuk Dovecot dan Postfix.
+func DefaultMailTLSCertPaths(paths OSPaths) (certPath, keyPath string) {
+	mailConfigDir := sanitizeConfigPathForTemplate(paths.MailConfigDir)
+	return joinConfigPath(mailConfigDir, "mail-default.pem"), joinConfigPath(mailConfigDir, "mail-default.key")
+}
+
 // RenderPostfixDropIn menghasilkan konfigurasi drop-in main.cf Postfix yang telah diperkeras untuk virtual mailbox, SASL, TLS, milter Rspamd, dan relay opsional.
 func RenderPostfixDropIn(hostname string, paths OSPaths, relay *store.MailRelayConfig) (string, error) {
 	normHost, err := NormalizeDomain(hostname)
@@ -75,7 +81,10 @@ func RenderPostfixDropIn(hostname string, paths OSPaths, relay *store.MailRelayC
 	fmt.Fprintf(&b, "smtpd_sender_login_maps = hash:%s\n", joinConfigPath(paths.MailConfigDir, "sender_login"))
 	b.WriteString("smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, defer_unauth_destination\n")
 	b.WriteString("smtpd_sender_restrictions = reject_sender_login_mismatch\n")
+	defaultCert, defaultKey := DefaultMailTLSCertPaths(paths)
 	b.WriteString("smtpd_tls_security_level = may\n")
+	fmt.Fprintf(&b, "smtpd_tls_cert_file = %s\n", defaultCert)
+	fmt.Fprintf(&b, "smtpd_tls_key_file = %s\n", defaultKey)
 	b.WriteString("smtpd_tls_mandatory_protocols = >=TLSv1.2\n")
 	b.WriteString("smtpd_tls_protocols = >=TLSv1.2\n")
 	b.WriteString("smtp_tls_protocols = >=TLSv1.2\n")
@@ -205,8 +214,45 @@ func RenderDovecotConfig(paths OSPaths, sniDomains []SNICertPair) string {
 	b.WriteString("  }\n")
 	b.WriteString("}\n\n")
 
+	b.WriteString("service imap-login {\n")
+	b.WriteString("  inet_listener imap {\n")
+	b.WriteString("    port = 143\n")
+	b.WriteString("  }\n")
+	b.WriteString("  inet_listener imaps {\n")
+	b.WriteString("    port = 993\n")
+	b.WriteString("    ssl = yes\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("namespace inbox {\n")
+	b.WriteString("  inbox = yes\n")
+	b.WriteString("  mailbox Drafts {\n")
+	b.WriteString("    auto = subscribe\n")
+	b.WriteString("    special_use = \\Drafts\n")
+	b.WriteString("  }\n")
+	b.WriteString("  mailbox Sent {\n")
+	b.WriteString("    auto = subscribe\n")
+	b.WriteString("    special_use = \\Sent\n")
+	b.WriteString("  }\n")
+	b.WriteString("  mailbox Junk {\n")
+	b.WriteString("    auto = subscribe\n")
+	b.WriteString("    special_use = \\Junk\n")
+	b.WriteString("  }\n")
+	b.WriteString("  mailbox Trash {\n")
+	b.WriteString("    auto = subscribe\n")
+	b.WriteString("    special_use = \\Trash\n")
+	b.WriteString("  }\n")
+	b.WriteString("  mailbox Archive {\n")
+	b.WriteString("    auto = subscribe\n")
+	b.WriteString("    special_use = \\Archive\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n\n")
+
+	defaultCert, defaultKey := DefaultMailTLSCertPaths(paths)
 	b.WriteString("ssl = required\n")
 	b.WriteString("ssl_min_protocol = TLSv1.2\n")
+	fmt.Fprintf(&b, "ssl_cert = <%s\n", defaultCert)
+	fmt.Fprintf(&b, "ssl_key = <%s\n", defaultKey)
 
 	validPairs := make([]SNICertPair, 0, len(sniDomains))
 	for _, pair := range sniDomains {

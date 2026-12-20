@@ -775,13 +775,19 @@
             {:else if wm.listError}
               <div class="state state--error">
                 <i class="ri-error-warning-line state__icon" aria-hidden="true"></i>
-                <p class="state__title">{isEn ? 'Failed to load messages' : 'Gagal memuat pesan'}</p>
+                <p class="state__title">
+                  {#if wm.listErrorCode === 'imap_not_installed' || wm.listErrorCode === 'imap_stopped'}
+                    {isEn ? 'Mail server is not ready' : 'Layanan Mail Server belum siap'}
+                  {:else}
+                    {isEn ? 'Failed to load messages' : 'Gagal memuat pesan'}
+                  {/if}
+                </p>
                 <p class="state__desc">{wm.listError}</p>
                 <div class="state__actions">
                   <button
                     type="button"
                     class="btn btn--secondary btn--sm"
-                    onclick={() => void wm.loadMessages(true)}
+                    onclick={() => void wm.refresh()}
                   >
                     {isEn ? 'Retry' : 'Coba Lagi'}
                   </button>

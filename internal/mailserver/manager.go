@@ -1342,8 +1342,12 @@ func (m *Manager) ListMailboxes(ctx context.Context, domainID int64) ([]MailboxW
 	return out, aliases, nil
 }
 
-// createMaildirSkeleton menyiapkan struktur folder Maildir cur/new/tmp dengan izin 0750.
+// createMaildirSkeleton menyiapkan struktur folder Maildir cur/new/tmp dengan izin 0750 serta kepemilikan vmail (5000:5000).
 func (m *Manager) createMaildirSkeleton(domain, localPart string) error {
+	domainDir, err := safeSubdirPath(m.cfg.Paths.VmailRoot, domain)
+	if err != nil {
+		return err
+	}
 	base, err := safeSubdirPath(m.cfg.Paths.VmailRoot, domain, localPart)
 	if err != nil {
 		return err
@@ -1353,7 +1357,12 @@ func (m *Manager) createMaildirSkeleton(domain, localPart string) error {
 			return fmt.Errorf("gagal membuat struktur Maildir (%s): %w", sub, err)
 		}
 	}
+	// Pastikan direktori induk /var/vmail dan /var/vmail/<domain> juga dimiliki 5000:5000 agar Dovecot tidak mendapat Permission denied.
+	chownVmailPath(m.cfg.Paths.VmailRoot)
+	chownVmailPath(domainDir)
+	chownVmailRecursive(base)
 	if m.cfg.Runner != nil && runtime.GOOS == "linux" {
+		_, _ = m.cfg.Runner.Run(context.Background(), "chown", "5000:5000", domainDir)
 		_, _ = m.cfg.Runner.Run(context.Background(), "chown", "-R", "5000:5000", base)
 	}
 	return nil
@@ -1830,6 +1839,19 @@ func (m *Manager) UpdateOwnMailboxProfile(ctx context.Context, mailboxID int64, 
 		return updated, nil
 	}
 	return m.cfg.Store.GetMailMailbox(ctx, mailboxID)
+}
+
+// DiagnoseLocalIMAP memeriksa status layanan Dovecot lokal untuk memberikan pesan diagnostik yang jelas saat koneksi IMAP gagal.
+func (m *Manager) DiagnoseLocalIMAP(ctx context.Context) (code, message string) {
+	st := m.detectServiceStatus(ctx, "dovecot")
+	switch {
+	case !st.Installed:
+		return "imap_not_installed", "Server IMAP lokal (Dovecot) belum terpasang. Buka FikPanel -> Mail Server -> Ringkasan & Stack lalu klik Pasang Stack Mail Server."
+	case !st.Active:
+		return "imap_stopped", "Layanan Dovecot IMAP sedang tidak aktif di server. Aktifkan layanan dovecot melalui FikPanel -> Mail Server atau menu Services."
+	default:
+		return "imap_unavailable", "Server IMAP lokal tidak merespons. Periksa konfigurasi atau log Dovecot di FikPanel -> Mail Server -> Antrean & Log."
+	}
 }
 
 // BuildLocalMailAccount membentuk mail.Account lokal ber-ID negatif (-mb.ID) agar terisolasi dari akun IMAP admin.

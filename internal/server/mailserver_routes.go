@@ -712,7 +712,7 @@ func (s *Server) handleMailServerSyncCloudflare(w http.ResponseWriter, r *http.R
 			strings.Contains(msg, "gagal membaca record DNS"),
 			strings.Contains(msg, "gagal menginisialisasi klien Cloudflare"):
 			log.Printf("mailserver dns.sync_cloudflare: %v", err)
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "komunikasi ke API Cloudflare gagal: " + msg})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "komunikasi ke API Cloudflare gagal: " + msg})
 		default:
 			writeMailServerError(w, "dns.sync_cloudflare", err)
 		}
@@ -1303,7 +1303,8 @@ func (s *Server) handleMailServerDMARCImport(w http.ResponseWriter, r *http.Requ
 		case errors.Is(err, mail.ErrAuthFailed):
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "autentikasi ke mailbox laporan DMARC ditolak"})
 		case errors.Is(err, mail.ErrUnavailable):
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "server IMAP lokal tidak dapat dihubungi"})
+			_, diagMsg := s.mailSrv.DiagnoseLocalIMAP(r.Context())
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": diagMsg})
 		default:
 			writeMailServerError(w, "dmarc.import.mailbox", err)
 		}
