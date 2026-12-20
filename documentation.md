@@ -721,6 +721,7 @@ flowchart TD
 | **BR-127** | Klien Rilis & Pembaruan Tahan Rate-Limit GitHub (Atom Feed Primer, Fallback Multi-Tier & Cache Dashboard 2 Menit) | Pengguna menjalankan `fikpanel versions`, `fikpanel update --check`, `fikpanel update`, atau memeriksa pembaruan di Pengaturan GUI | Menghilangkan galat `403 Forbidden` akibat batas kuota 60 req/jam GitHub REST API unauthenticated bagi ratusan server di belakang IP publik/CGNAT yang sama: (1) `updater.Client.ListReleases` memakai umpan Atom publik `https://github.com/FikFikk/fikpanel/releases.atom` sebagai jalur utama (CDN-cached, 0 kuota REST API, retry + fallback IPv4/HTTP1.1) dengan fallback otomatis ke REST API (mendukung `GITHUB_TOKEN`/`GH_TOKEN` opsional untuk 5.000 req/jam) dan redirect `/releases/latest`; pada mode `--all`, bila REST API terkena `403`/`429` tetap otomatis beralih ke Atom feed tanpa gagal; (2) `ResolveLatestTag` menambahkan lapisan Atom feed di antara redirect `/releases/latest` dan REST API; serta (3) `GET /api/settings/updater/check` menyimpan hasil cek versi selama 2 menit (dapat dilewati dengan `?force=1`) agar penyegaran tab dasbor tidak membebani GitHub. |
 | **BR-128** | Hardening Keamanan Diff-Review v0.7.16 (Allowlist Env Subproses Tenant, Anti-Symlink Deploy/Log, Prefiks Path Panel Terproteksi, Fail-Closed PHP-FPM & Cloudflare, Redirect Allowlist Updater, serta Enkripsi & Redaksi Webhook) | Eksekusi build/deploy situs, isolasi situs, pemeriksaan rilis GitHub, dekripsi kredensial Cloudflare, penyimpanan & ekspor konfigurasi webhook | Menutup 7 temuan audit *diff-review* (Cloudflare Security Audit Gate) pada rentang `v0.7.13..v0.7.15`: (1) **Isolasi Environment Subproses Tenant (`sanitizeSiteExecEnv`)**: seluruh perintah build/deploy (`git`, `composer`, `npm`, `artisan`, `go build`, `pip`, MCP pull, template Laravel) menyaring `os.Environ()` dengan allowlist ketat dan mengosongkan `syscall.Credential.Groups` agar variabel rahasia daemon root (`GITHUB_TOKEN`, `GH_TOKEN`, `CLOUDFLARE_*`, `AWS_*`, `FIKPANEL_*`, AI/DB secret) tidak pernah bocor ke proses situs; (2) **Anti-Symlink Deploy Log & `.env`**: seluruh penulisan root ke `fikpanel-deploy.log` (`0600`) dan `.env` (`0640`) memakai `writeFileAtomicNoSymlink`, pembacaan `.env.example` memakai `readRegularFileNoSymlink`, dan template Laravel (`composer create-project` & `artisan migrate`) dijalankan sebagai pengguna terisolasi situs; (3) **Pemblokiran Prefiks Direktori Sistem & Data Panel**: `ValidateRootPath`, `IsSharedSystemRoot`, dan `ApplySitePermissions` (termasuk verifikasi `EvalSymlinks` & penolakan symlink) memblokir seluruh prefiks `/etc/*`, `/root/*`, `/usr/*`, `/bin/*`, `/sbin/*`, `/boot/*`, `/proc/*`, `/sys/*`, `/dev/*`, `/run/*`, `/opt/fikpanel*`, `/var/lib/fikpanel*`, `/var/lib/panel*`, dan `/etc/fikpanel*`; (4) **Fail-Closed PHP-FPM Isolation**: `sites.Manager.Apply` mempropagasi galat `EnsureSitePHPPool` sehingga situs terisolasi tidak pernah diam-diam turun ke socket bersama `www-data`; (5) **Redirect Allowlist & Cross-Host Auth Stripping Updater**: seluruh klien HTTP updater (`releases.atom`, REST API, dan unduhan aset) dibatasi maksimal 5 redirect ke host resmi GitHub/baseURL serta otomatis mencabut header `Authorization` saat berpindah origin; (6) **Fail-Closed Dekripsi Cloudflare**: galat dekripsi `.panel.key` mengosongkan mask pada `GetConfig` dan mengembalikan galat eksplisit pada `getCredentials` tanpa pernah mengirim ciphertext mentah; serta (7) **Enkripsi at-Rest `system_webhooks.webhook_url` & Redaksi Ekspor Vault**: URL webhook (token Telegram/Discord) dienkripsi AES-256-GCM di SQLite (termasuk migrasi plaintext otomatis saat startup) dan otomatis disembunyikan (`webhooks_redacted: true`) pada `GET /api/settings/config/export` selama Vault terkunci. |
 | **BR-129** | Modul Webmail Native 3-Panel (`#/mail`), Gateway IMAP/SMTP Ber-Pool, Realtime IDLE Fan-Out, Sanitasi Berlapis & Proxy Gambar HMAC (v0.8.0) | Pengguna menghubungkan akun email IMAP/SMTP (lokal Dovecot/Postfix maupun eksternal), membaca/mencari/mengelola pesan, menyusun draf/balasan/terusan, atau menerima email baru secara realtime | Menghadirkan klien Webmail native satu-biner tanpa PHP maupun penyalinan isi email ke database panel: (1) **Akun Terenkripsi & Terisolasi Per Pengguna**: tabel `mail_accounts` (migrasi `025`) menyimpan password terenkripsi AES-256-GCM terikat `user_id` (`ON DELETE CASCADE`), wajib lulus uji koneksi IMAP+SMTP sebelum disimpan, melarang penggunaan ulang password tersimpan apabila host/port/keamanan/username diubah (mencegah eksfiltrasi kredensial), dan dilengkapi **Deteksi Server Otomatis** (probe lokal `127.0.0.1` → DNS SRV RFC 6186 → tebakan `mail.<domain>`); (2) **Performa Tinggi & Realtime**: pool koneksi IMAP (maks 3/akun, NOOP health-check, epoch invalidation, janitor 1 menit), LRU memori ber-anggaran byte (daftar UID 15s, pesan terparse 64 MB / 10m, folder 20s), paginasi kursor UID, parsing MIME streaming berbatas 50 MB (anti-deadlock saat melebihi batas), 1 koneksi IMAP `IDLE` bersama per akun di-fan-out ke semua tab lewat SSE (dengan sinyal `fatal` penghenti reconnect loop dan fallback `NOOP` 30s), serta UI 3-panel virtual list 60fps dengan optimistic update + rollback, prefetch tetangga 150ms, dan pintasan keyboard (`j/k`, `c`, `r`, `a`, `f`, `e`, `s`, `#`, `u`, `/`); (3) **Keamanan Berlapis**: sanitasi HTML dua lapis (pre-pass tokenizer + `bluemonday` raster-only data URI tanpa SVG & regex atribut ketat) dirender di `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc=...>` ber-CSP ketat tanpa `allow-scripts`/`allow-same-origin`; gambar eksternal diblokir default (anti tracking pixel) dan dimuat via proxy same-origin bertanda tangan HMAC-SHA256 anti-SSRF (termasuk blokir `100.64.0.0/10`, raster-only ≤ 5 MB, semaphore 8); lampiran dipaksa `application/octet-stream` + `attachment` kecuali pratinjau raster aman; header `From` selalu dikunci ke alamat akun; rate limit kirim 10/menit/akun, probe akun 10/menit/user, autoconfig 20/menit/user; serta error login IMAP/SMTP dikembalikan HTTP `422` agar tidak memutus sesi panel; dan (4) **Tulis, Balas, Teruskan & Draf Utuh**: teks polos dikonversi otomatis ke `multipart/alternative` aman, mendukung lampiran hingga 25 MB / 20 file dan 50 penerima, mempreservasi `Bcc` & lampiran asli saat mengedit ulang draf tersimpan maupun meneruskan pesan, serta menyimpan salinan ke `Sent` dan mencatat audit log `mail.send`. |
+| **BR-130** | Mail Server Self-Hosted (Postfix + Dovecot + Rspamd), Deliverability Suite (SPF/DKIM/DMARC + Cloudflare 1-Klik), & Portal Webmail Mandiri (v0.9.0) | Administrator memasang stack mail server, mendaftarkan domain email, mengelola mailbox/alias, menyinkronkan DNS deliverability, mengimpor laporan DMARC, atau membuka portal webmail mandiri bagi pengguna mailbox | Menyediakan ekosistem email bisnis mandiri setara cPanel tanpa akses admin panel bagi pengguna akhir: (1) **Stack Mail Server Terkelola**: instalasi asinkron Postfix, Dovecot, Rspamd, dan Fail2ban dengan konfigurasi anti-open-relay, pencegahan pemalsuan pengirim, opsi smarthost SMTP relay keluar dengan kredensial terenkripsi di penyimpanan rahasia, serta manajemen antrean email keluar; (2) **Deliverability Suite & Cloudflare 1-Klik**: pembuatan otomatis pasangan kunci DKIM 2048-bit (dengan dukungan rotasi selector), penyusun kebijakan SPF & DMARC terpandu beserta skor kesehatan DNS, sinkronisasi 1-klik ke Cloudflare dalam mode DNS Only, penerbitan sertifikat TLS untuk hostname mail & webmail, serta impor analitik laporan agregat DMARC (RUA) baik unggahan berkas maupun penarikan dari mailbox dengan deduplikasi laporan dan perlindungan terhadap bom dekompresi (batas 5 MB input, 25 MB hasil dekompresi, dan 5000 baris per laporan); (3) **Mailbox & Alias Virtual**: manajemen kotak surat per domain dengan kuota fleksibel (0 = tanpa batas hingga 1 TB), kebijakan kata sandi 8–72 byte berformat `{BLF-CRYPT}`, pemetaan alias/forwarder, serta pencabutan otomatis seluruh sesi aktif ketika mailbox dinonaktifkan atau kata sandi berubah; dan (4) **Portal Webmail Mandiri (`https://webmail.<domain>`) & SSO 1-Klik**: antarmuka kotak surat bergaya cPanel yang terpisah sepenuhnya dari sesi administrator panel, dilengkapi mekanisme login mailbox mandiri dengan pembatasan percobaan gagal, pengaturan tanda tangan & kebijakan gambar eksternal oleh pemilik mailbox, serta lompatan SSO 1-klik dari admin melalui token sekali pakai berdurasi 30 detik. |
 
 ### Siklus Hidup Entitas Akun Webmail (`mail_accounts`)
 
@@ -743,3 +744,100 @@ flowchart LR
 | `imap_security` / `smtp_security` | `tls` (TLS ≥ 1.2), `starttls`, atau `none` | Mode `none` dan skip verifikasi sertifikat hanya diizinkan ke host loopback (`127.0.0.1` / `localhost`) |
 | `remote_images` | `ask` (default), `always` (via proxy HMAC), atau `never` | Melindungi privasi admin dari tracking pixel & kebocoran IP |
 | Isi Email & Lampiran | Tidak disimpan ke SQLite/disk; hanya cache LRU memori 64 MB / 10m | Batas baca 50 MB, teks 1 MB, HTML 2 MB, lampiran keluar 25 MB / 20 file, 50 penerima, 500 UID per batch |
+
+### Siklus Hidup Mail Server Domain, Mailbox, Portal Webmail Mandiri & DMARC Deliverability (v0.9.0)
+
+```mermaid
+flowchart TD
+    Install["Instalasi Stack (Postfix, Dovecot, Rspamd, Fail2ban)"] --> AddDomain["Daftarkan Domain Email (MailDomain)"]
+    AddDomain --> GenDKIM["Bangkitkan Kunci DKIM 2048-bit & Selector"]
+    GenDKIM --> SyncDNS["Konfigurasi DNS: MX, A, SPF, DKIM, DMARC (Manual / Cloudflare 1-Klik)"]
+    SyncDNS --> IssueTLS["Terbitkan Sertifikat TLS (mail.<domain> & webmail.<domain>)"]
+    IssueTLS --> ActiveDomain["Domain Siap Kirim/Terima & Portal Webmail Aktif"]
+
+    ActiveDomain --> CreateMB["Buat Mailbox & Alias (MailMailbox / MailAlias)"]
+    CreateMB --> MBActive["Mailbox Aktif (Kuota, Sandi {BLF-CRYPT})"]
+    MBActive --> UserLogin["Login Mandiri Pengguna Mailbox (TTL 12 Jam)"]
+    MBActive --> AdminSSO["Lompatan SSO 1-Klik Admin (Token 30 Detik Sekali Pakai)"]
+    AdminSSO --> SSOSession["Sesi Webmail SSO Terisolasi (TTL 4 Jam)"]
+    UserLogin --> Portal["Portal Webmail Mandiri (https://webmail.<domain>)"]
+    SSOSession --> Portal
+    MBActive -- "Dinonaktifkan / Ganti Sandi" --> Revoke["Cabut Seluruh Sesi & Token SSO Aktif"]
+    Revoke --> MBDisabled["Mailbox Nonaktif / Wajib Login Ulang"]
+    MBDisabled -- "Diaktifkan Kembali" --> MBActive
+
+    ActiveDomain --> ImportDMARC["Impor Laporan DMARC RUA (Unggahan / Tarik Mailbox)"]
+    ImportDMARC --> DedupDMARC{"Duplikat (domain, org, report_id)?"}
+    DedupDMARC -- "Ya" --> SkipDMARC["Lewati Laporan"]
+    DedupDMARC -- "Tidak" --> EvalPolicy["Analisis Rasio Lulus & Sumber Pengirim"]
+    EvalPolicy --> ProgressPolicy["Naikkan Kebijakan DMARC: none -> quarantine -> reject"]
+    ProgressPolicy --> SyncDNS
+```
+
+#### Aturan Entitas `MailDomain`
+
+| Field | Aturan Bisnis | Catatan |
+| --- | --- | --- |
+| `domain` | Wajib unik, FQDN valid, huruf kecil, bukan alamat IP atau localhost, tanpa karakter kontrol/spasi | Menjadi identitas utama pengiriman/penerimaan email |
+| `mail_hostname` | FQDN valid untuk layanan SMTP/IMAP dan sertifikat TLS | Umumnya `mail.<domain>` |
+| `webmail_hostname` | FQDN valid untuk vhost portal webmail mandiri; boleh kosong bila fitur webmail dimatikan | Umumnya `webmail.<domain>` |
+| `webmail_enabled` | Aktif/nonaktif (default aktif) | Menonaktifkan portal menolak seluruh login, SSO, dan sesi berjalan untuk domain terkait |
+| `dkim_selector` | Huruf kecil alfanumerik/strip (maks 32 karakter), tanpa spasi/karakter kontrol | Berubah otomatis saat rotasi kunci DKIM 2048-bit |
+| `spf_policy` | Salah satu dari `~all`, `-all`, atau `?all` (default `~all`) | Mengatur ketegasan otorisasi pengirim domain |
+| `spf_includes` | Daftar domain pengirim tepercaya tambahan (underscore diizinkan untuk label DNS) | Digabung ke record TXT SPF domain |
+| `dmarc_policy` | Salah satu dari `none`, `quarantine`, atau `reject` (default `none`) | Dinaikkan bertahap setelah tingkat kelulusan laporan DMARC stabil |
+| `dmarc_pct` | Rentang `1`–`100` (default `100`) | Persentase pesan yang tunduk pada kebijakan DMARC |
+| `dmarc_adkim` / `dmarc_aspf` | `r` (relaxed, default) atau `s` (strict) | Menentukan ketegasan keselarasan domain DKIM dan SPF |
+| `dmarc_rua` / `dmarc_ruf` | Alamat email valid (prefiks `mailto:` otomatis ditambahkan bila belum ada); opsional | Tujuan pengiriman laporan agregat (RUA) dan forensik (RUF) |
+| `catch_all_target` | Alamat email tujuan valid atau kosong | Menampung seluruh pesan ke alamat tak dikenal di domain |
+| `tls_enabled` | Status keaktifan sertifikat TLS domain | Diperbarui setelah penerbitan/verifikasi sertifikat berhasil |
+
+#### Aturan Entitas `MailMailbox`
+
+| Field | Aturan Bisnis | Catatan |
+| --- | --- | --- |
+| `local_part` | Huruf kecil alfanumerik serta `._+-` (maks 64 karakter), unik per domain, dilarang `..`, akhiran `.`, atau `*` | Karakter `*` dicadangkan khusus untuk autentikasi SSO master-user lokal |
+| `email` | Gabungan `local_part@domain`, wajib unik lintas seluruh server | Alamat login mailbox dan pengirim wajib |
+| `display_name` | Maks 120 karakter, tanpa karakter kontrol baris baru | Ditampilkan pada header pengirim pesan keluar |
+| `password` | Wajib 8–72 byte tanpa karakter kontrol; disimpan sebagai hash `{BLF-CRYPT}` (bcrypt cost 12) | Tidak pernah ditampilkan kembali; mengganti sandi mencabut seluruh sesi lama |
+| `quota_mb` | Bilangan bulat `0` hingga `1048576` MB (1 TB); default `1024` MB | Nilai `0` berarti kuota penyimpanan tanpa batas |
+| `active` | Aktif/nonaktif (default aktif) | Saat dinonaktifkan, seluruh sesi webmail & token SSO aktif langsung dicabut |
+| `signature_html` | Maks 16 KB | Tanda tangan pesan milik pemilik mailbox |
+| `external_images_policy` | `ask` (default), `allow`/`always`, atau `block`/`never` | Menentukan apakah gambar jarak jauh dimuat otomatis melalui proxy aman atau ditanyakan dulu |
+
+#### Aturan Entitas `MailAlias`
+
+| Field | Aturan Bisnis | Catatan |
+| --- | --- | --- |
+| `source_email` | Wajib alamat email valid yang berada pada domain induk yang sama | Satu sumber dapat diarahkan ke beberapa tujuan berbeda |
+| `destination_email` | Wajib alamat email valid (lokal maupun eksternal) | Pasangan `(source_email, destination_email)` wajib unik |
+
+#### Aturan Entitas `DMARCReport`
+
+| Field | Aturan Bisnis | Catatan |
+| --- | --- | --- |
+| Identitas Unik | Kombinasi `(domain_id, org_name, report_id)` wajib unik | Impor ulang laporan yang sama otomatis dilewati (deduplikasi) |
+| Batas Impor Berkas | Ukuran input maks 5 MB, hasil dekompresi XML maks 25 MB, maks 5000 record per laporan | Mencegah serangan bom dekompresi, XXE, dan luapan memori |
+| Agregasi Statistik | Menyimpan `total_count`, `pass_count`, `fail_count`, dan rentang waktu `begin_ts`–`end_ts` | Dasar analitik tren harian dan sumber pengirim teratas |
+
+#### Aturan Entitas `WebmailSession` & `WebmailSSOToken`
+
+| Entitas / Field | Aturan Bisnis | Catatan |
+| --- | --- | --- |
+| `WebmailSession` | Terpisah total dari sesi administrator panel; hanya memiliki hak atas satu mailbox miliknya | Token disimpan sebagai ringkasan kriptografis; kredensial koneksi terenkripsi di penyimpanan |
+| Durasi Sesi | `12 jam` untuk login mandiri, `4 jam` untuk sesi hasil SSO admin | Berakhir otomatis saat kedaluwarsa, logout, mailbox/domain/webmail dinonaktifkan, atau sandi diubah |
+| `WebmailSSOToken` | Token acak 256-bit, berlaku `30 detik`, **sekali pakai** | Langsung dihapus atomik begitu ditukar menjadi sesi SSO; hanya boleh diterbitkan administrator |
+
+#### Tabel Transisi Status (Mail Server, DMARC & Mailbox)
+
+| Entitas | Status Awal | Pemicu (Trigger) | Status Akhir | Aturan Bisnis & Efek Samping |
+| --- | --- | --- | --- | --- |
+| **Stack Installer** | `idle` | Administrator memulai instalasi stack | `running` | Satu proses instalasi aktif dalam satu waktu; permintaan ganda ditolak |
+| **Stack Installer** | `running` | Seluruh paket & konfigurasi selesai dipasang | `success` | Stack siap menerima domain, mailbox, dan pengiriman/penerimaan email |
+| **Stack Installer** | `running` | Salah satu tahap instalasi gagal | `failed` | Log kesalahan disimpan untuk diagnosa dan administrator dapat mengulangi instalasi |
+| **DMARC Policy** | `none` | Seluruh pengirim sah telah lulus SPF/DKIM pada laporan DMARC | `quarantine` | Email gagal autentikasi mulai diarahkan ke folder spam/karantina (dapat bertahap lewat `pct`) |
+| **DMARC Policy** | `quarantine` | Tingkat kegagalan sumber sah mendekati nol dan `pct=100` | `reject` | Email palsu yang gagal DMARC ditolak penuh oleh server penerima |
+| **DMARC Policy** | `reject` / `quarantine` | Terdeteksi pengirim resmi baru belum terautentikasi | `none` / `quarantine` | Pelonggaran sementara untuk mencegah penolakan email bisnis sah sampai DNS diperbaiki |
+| **MailMailbox** | `active` | Administrator menonaktifkan mailbox | `disabled` | Seluruh sesi webmail dan token SSO milik mailbox langsung dicabut; akses ditolak |
+| **MailMailbox** | `disabled` | Administrator mengaktifkan kembali mailbox | `active` | Mailbox dapat login dan menerima email kembali; pengguna wajib membuat sesi baru |
+| **MailMailbox** | `active` | Pemilik atau administrator mengganti kata sandi | `active` | Seluruh sesi lama dicabut; khusus perubahan mandiri dari portal, sesi baru langsung diterbitkan untuk perangkat aktif |

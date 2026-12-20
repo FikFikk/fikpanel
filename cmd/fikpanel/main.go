@@ -28,7 +28,7 @@ import (
 
 var (
 	// version menyimpan informasi versi rilis saat kompilasi
-	version = "0.8.0"
+	version = "0.9.0"
 )
 
 func main() {
