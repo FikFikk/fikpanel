@@ -9,6 +9,13 @@ export interface MailFramePalette {
   link: string;
 }
 
+export interface BuildMailSrcdocOptions {
+  origin?: string;
+  proxyPath?: string;
+}
+
+const DEFAULT_IMG_PROXY_PATH = '/api/mail/img';
+
 // Sanitasi nilai warna sebelum disisipkan ke blok <style> srcdoc
 function safeCssVal(raw: string): string {
   return raw.replace(/[<>{};"'\\]/g, '').trim() || 'inherit';
@@ -27,17 +34,34 @@ function safeOriginUrl(raw: string): string {
   }
 }
 
+// Validasi path proxy gambar relative same-origin agar tidak dapat menyuntikkan direktif CSP berbahaya
+function safeProxyPath(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return DEFAULT_IMG_PROXY_PATH;
+  if (!/^\/[a-zA-Z0-9/_-]+$/.test(trimmed) || trimmed.startsWith('//')) {
+    return DEFAULT_IMG_PROXY_PATH;
+  }
+  return trimmed;
+}
+
 // Bangun dokumen HTML utuh untuk atribut srcdoc pada <iframe sandbox>
-export function buildMailSrcdoc(sanitizedHtml: string, palette: MailFramePalette, origin = ''): string {
+export function buildMailSrcdoc(
+  sanitizedHtml: string,
+  palette: MailFramePalette,
+  originOrOptions: string | BuildMailSrcdocOptions = '',
+): string {
   const bg = safeCssVal(palette.bg);
   const text = safeCssVal(palette.text);
   const muted = safeCssVal(palette.muted);
   const border = safeCssVal(palette.border);
   const link = safeCssVal(palette.link);
-  const safeOrigin = safeOriginUrl(origin);
+  const rawOrigin = typeof originOrOptions === 'string' ? originOrOptions : (originOrOptions.origin ?? '');
+  const rawProxyPath = typeof originOrOptions === 'string' ? undefined : originOrOptions.proxyPath;
+  const safeOrigin = safeOriginUrl(rawOrigin);
+  const proxyPath = safeProxyPath(rawProxyPath);
 
-  // Meta CSP lapis kedua: izinkan gambar hanya dari endpoint proxy origin panel & data URI
-  const imgSrc = safeOrigin ? `${safeOrigin}/api/mail/img data:` : 'data:';
+  // Meta CSP lapis kedua: izinkan gambar hanya dari endpoint proxy origin terkait & data URI
+  const imgSrc = safeOrigin ? `${safeOrigin}${proxyPath} data:` : 'data:';
   const baseTag = safeOrigin ? `<base href="${safeOrigin}/" target="_blank">` : '<base target="_blank">';
   const csp = `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; font-src data:; script-src 'none'; form-action 'none'; object-src 'none'`;
 

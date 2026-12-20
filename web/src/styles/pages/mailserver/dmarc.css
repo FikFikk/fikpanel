@@ -1,0 +1,220 @@
+/* Gaya tab Laporan DMARC: KPI agregat, dropzone impor XML/GZ/ZIP, grafik tren harian, & tabel sumber */
+@layer pages {
+  .pg-mailserver-dmarc {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-width: 0;
+
+    .dmarc-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+    }
+
+    .dmarc-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .dmarc-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: var(--space-3);
+    }
+
+    .dmarc-kpi-card {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-1);
+      padding: var(--space-4);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+    }
+
+    .dmarc-kpi-label {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+    }
+
+    .dmarc-kpi-val {
+      font-family: var(--font-mono);
+      font-size: var(--text-2xl);
+      font-weight: var(--weight-bold);
+      color: var(--text);
+      line-height: var(--leading-tight);
+
+      &.is-pass {
+        color: var(--success-strong);
+      }
+
+      &.is-fail {
+        color: var(--danger-strong);
+      }
+    }
+
+    .dmarc-upload-zone {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      padding: var(--space-4);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-lg);
+      background: var(--bg-inset);
+      transition: border-color var(--duration-fast) ease, background var(--duration-fast) ease;
+
+      &.is-over {
+        border-color: var(--accent);
+        background: var(--tint-accent);
+      }
+    }
+
+    .dmarc-upload-meta {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+    }
+
+    .dmarc-upload-hint {
+      font-size: var(--text-xs);
+      color: var(--text-subtle);
+    }
+
+    .dmarc-file-hidden {
+      display: none;
+    }
+
+    .dmarc-card {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+      padding: var(--space-4) var(--space-5);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .dmarc-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+
+    .dmarc-card-title {
+      margin: 0;
+      font-size: var(--text-md);
+      font-weight: var(--weight-semibold);
+      color: var(--text);
+    }
+
+    .dmarc-legend {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-3);
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+    }
+
+    .dmarc-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+    }
+
+    .dmarc-legend-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: var(--radius-full);
+
+      &.is-pass {
+        background: var(--success);
+      }
+
+      &.is-fail {
+        background: var(--danger);
+      }
+    }
+
+    /* Grafik batang bertumpuk harian berbasis custom property CSS */
+    .dmarc-chart {
+      display: flex;
+      align-items: flex-end;
+      gap: var(--space-2);
+      height: 170px;
+      padding: var(--space-3) var(--space-2) var(--space-1);
+      overflow-x: auto;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+
+    .dmarc-bar-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: var(--space-1);
+      flex: 1;
+      min-width: 28px;
+      height: 100%;
+    }
+
+    .dmarc-bar-stack {
+      display: flex;
+      flex-direction: column-reverse;
+      width: 100%;
+      max-width: 32px;
+      height: var(--bar-h, 0%);
+      min-height: 2px;
+      border-radius: var(--radius-xs) var(--radius-xs) 0 0;
+      overflow: hidden;
+      background: var(--bg-active);
+    }
+
+    .dmarc-bar-pass {
+      height: var(--pass-pct, 0%);
+      background: var(--success);
+    }
+
+    .dmarc-bar-fail {
+      height: var(--fail-pct, 0%);
+      background: var(--danger);
+    }
+
+    .dmarc-bar-date {
+      font-family: var(--font-mono);
+      font-size: var(--text-2xs);
+      color: var(--text-subtle);
+      white-space: nowrap;
+    }
+
+    .dmarc-detail-row {
+      padding: var(--space-3);
+      background: var(--bg-inset);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+    }
+
+    @media (max-width: 640px) {
+      .dmarc-card {
+        padding: var(--space-4);
+      }
+
+      .dmarc-kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+  }
+}

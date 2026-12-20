@@ -6,9 +6,10 @@
   interface Props {
     html: string;
     lightPaper: boolean;
+    proxyPath?: string;
   }
 
-  let { html, lightPaper }: Props = $props();
+  let { html, lightPaper, proxyPath = '/api/mail/img' }: Props = $props();
 
   function readPalette(useLight: boolean): MailFramePalette {
     if (useLight) {
@@ -29,12 +30,12 @@
     };
   }
 
-  // Hitung ulang dokumen srcdoc bila isi HTML, mode kertas, atau tema/surface panel berubah
+  // Hitung ulang dokumen srcdoc bila isi HTML, mode kertas, path proxy, atau tema/surface panel berubah
   const doc = $derived.by(() => {
     void appearanceState.theme_mode;
     void appearanceState.surface_style;
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    return buildMailSrcdoc(html, readPalette(lightPaper), origin);
+    return buildMailSrcdoc(html, readPalette(lightPaper), { origin, proxyPath });
   });
 </script>
 

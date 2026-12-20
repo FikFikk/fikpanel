@@ -1,0 +1,271 @@
+/* Gaya tab Domain, Record DNS, Skor Deliverability, & Kebijakan SPF/DMARC Mail Server */
+@layer pages {
+  .pg-mailserver-domains {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-width: 0;
+
+    .dom-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+    }
+
+    .dom-list {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+    }
+
+    .dom-card {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+      padding: var(--space-4) var(--space-5);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-sm);
+      transition: border-color var(--duration-fast) ease;
+
+      &:hover {
+        border-color: var(--border-strong);
+      }
+
+      &.is-selected {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 1px var(--ring-accent), var(--shadow-sm);
+      }
+    }
+
+    .dom-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--space-3);
+    }
+
+    .dom-title-group {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-1);
+      min-width: 0;
+    }
+
+    .dom-name-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .dom-name {
+      margin: 0;
+      font-size: var(--text-lg);
+      font-weight: var(--weight-semibold);
+      color: var(--text);
+      word-break: break-all;
+    }
+
+    .dom-hosts {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-3);
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+    }
+
+    .dom-host-link {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      color: var(--info);
+      text-decoration: none;
+
+      &:hover {
+        text-decoration: underline;
+      }
+    }
+
+    .dom-stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-3);
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+    }
+
+    .dom-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+      padding-top: var(--space-3);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* Panel pemeriksaan DNS dan skor deliverability */
+    .dns-panel {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-4);
+    }
+
+    .health-banner {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: var(--space-4);
+      align-items: center;
+      padding: var(--space-4);
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+    }
+
+    .health-score-ring {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 78px;
+      height: 78px;
+      border-radius: var(--radius-full);
+      border: 3px solid var(--border-strong);
+      background: var(--bg-surface);
+      flex-shrink: 0;
+
+      &.is-good {
+        border-color: var(--success);
+        background: var(--tint-success);
+        color: var(--success-strong);
+      }
+
+      &.is-warn {
+        border-color: var(--warning);
+        background: var(--tint-warning);
+        color: var(--warning-strong);
+      }
+
+      &.is-bad {
+        border-color: var(--danger);
+        background: var(--tint-danger);
+        color: var(--danger-strong);
+      }
+    }
+
+    .health-grade {
+      font-size: var(--text-xl);
+      font-weight: var(--weight-bold);
+      line-height: 1;
+    }
+
+    .health-num {
+      font-family: var(--font-mono);
+      font-size: var(--text-2xs);
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .health-checks-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: var(--space-2);
+    }
+
+    .health-check-item {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-2);
+      padding: var(--space-3);
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      font-size: var(--text-xs);
+
+      &.is-pass {
+        border-color: var(--ring-success);
+        background: var(--tint-success);
+      }
+
+      &.is-warn {
+        border-color: var(--ring-warning);
+        background: var(--tint-warning);
+      }
+
+      &.is-fail {
+        border-color: var(--ring-danger);
+        background: var(--tint-danger);
+      }
+    }
+
+    .health-check-label {
+      font-weight: var(--weight-semibold);
+      color: var(--text);
+    }
+
+    .health-check-detail {
+      color: var(--text-muted);
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    .dns-value-cell {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-2);
+      min-width: 0;
+    }
+
+    .dns-value-code {
+      flex: 1;
+      min-width: 0;
+      padding: var(--space-1) var(--space-2);
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+      word-break: break-all;
+      white-space: pre-wrap;
+    }
+
+    /* Form kebijakan SPF, DMARC & catch-all */
+    .policy-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--space-3);
+    }
+
+    .policy-grid-full {
+      grid-column: 1 / -1;
+    }
+
+    .include-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+
+    @media (max-width: 640px) {
+      .dom-card {
+        padding: var(--space-4);
+      }
+
+      .health-banner {
+        grid-template-columns: minmax(0, 1fr);
+        justify-items: start;
+      }
+
+      .policy-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+  }
+}

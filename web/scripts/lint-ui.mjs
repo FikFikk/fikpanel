@@ -17,10 +17,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
-// File yang boleh memuat nilai mentah (sumber token & klien API itu sendiri)
+// File yang boleh memuat nilai mentah (sumber token & klien API panel/webmail standalone)
 const ALLOW = {
   UI001: [/styles[\\/]tokens\.css$/],
-  SEC003: [/lib[\\/]api\.ts$/],
+  SEC003: [/lib[\\/]api\.ts$/, /lib[\\/]webmail[\\/]client\.ts$/],
 };
 
 const files = [];

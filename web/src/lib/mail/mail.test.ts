@@ -63,6 +63,21 @@ describe('html-frame', () => {
     assert.match(doc, /<base target="_blank">/);
     assert.equal(doc.includes('javascript:'), false);
   });
+
+  it('mendukung proxyPath kustom untuk portal webmail standalone dan menolak nilai berbahaya', () => {
+    const okDoc = buildMailSrcdoc('<img src="/webmail/api/img?x=1">', testPalette, {
+      origin: 'https://webmail.example.test',
+      proxyPath: '/webmail/api/img',
+    });
+    assert.match(okDoc, /img-src https:\/\/webmail\.example\.test\/webmail\/api\/img data:/);
+
+    const badDoc = buildMailSrcdoc('<p>Uji</p>', testPalette, {
+      origin: 'https://webmail.example.test',
+      proxyPath: '/webmail/api/img; script-src *',
+    });
+    assert.match(badDoc, /img-src https:\/\/webmail\.example\.test\/api\/mail\/img data:/);
+    assert.equal(badDoc.includes('script-src *'), false);
+  });
 });
 
 describe('linkify', () => {
