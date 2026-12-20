@@ -151,8 +151,12 @@ func writeMailServerError(w http.ResponseWriter, op string, err error) {
 	var maxErr *http.MaxBytesError
 	switch {
 	case errors.As(err, &maxErr):
+		limitMsg := fmt.Sprintf("%d MB", maxErr.Limit>>20)
+		if maxErr.Limit < 1<<20 {
+			limitMsg = fmt.Sprintf("%d KB", maxErr.Limit>>10)
+		}
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
-			"error": fmt.Sprintf("ukuran payload melebihi batas maksimum %d MB", maxErr.Limit>>20),
+			"error": fmt.Sprintf("ukuran payload melebihi batas maksimum %s", limitMsg),
 		})
 	case errors.Is(err, store.ErrMailDomainNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": store.ErrMailDomainNotFound.Error()})
@@ -512,7 +516,18 @@ func (s *Server) handleMailServerUpdatePolicy(w http.ResponseWriter, r *http.Req
 		writeMailServerError(w, "policy.update.id", err)
 		return
 	}
-	var in mailserver.DMARCPolicyInput
+	var in struct {
+		SPFPolicy      *string   `json:"spf_policy"`
+		SPFIncludes    *[]string `json:"spf_includes"`
+		DMARCPolicy    *string   `json:"dmarc_policy"`
+		DMARCPct       *int      `json:"dmarc_pct"`
+		DMARCAdkim     *string   `json:"dmarc_adkim"`
+		DMARCAspf      *string   `json:"dmarc_aspf"`
+		DMARCRua       *string   `json:"dmarc_rua"`
+		DMARCRuf       *string   `json:"dmarc_ruf"`
+		CatchAllTarget *string   `json:"catch_all_target"`
+		WebmailEnabled *bool     `json:"webmail_enabled"`
+	}
 	if err := readMailServerJSON(w, r, &in); err != nil {
 		writeMailServerError(w, "policy.update.decode", err)
 		return
@@ -524,23 +539,53 @@ func (s *Server) handleMailServerUpdatePolicy(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Isi nilai bawaan dari kebijakan saat ini agar pembaruan parsial tetap lolos validasi.
-	merged := in
-	if merged.SPFPolicy == "" {
-		merged.SPFPolicy = cur.SPFPolicy
+	// Pertahankan nilai lama untuk field yang tidak dikirim; field eksplisit "" atau [] tetap mengosongkan nilai.
+	merged := mailserver.DMARCPolicyInput{
+		SPFPolicy:      cur.SPFPolicy,
+		DMARCPolicy:    cur.DMARCPolicy,
+		DMARCPct:       cur.DMARCPct,
+		DMARCAdkim:     cur.DMARCADKIM,
+		DMARCAspf:      cur.DMARCASPF,
+		DMARCRua:       cur.DMARCRUA,
+		DMARCRuf:       cur.DMARCRUF,
+		CatchAllTarget: cur.CatchAllTarget,
+		WebmailEnabled: in.WebmailEnabled,
 	}
-	if merged.DMARCPolicy == "" {
-		merged.DMARCPolicy = cur.DMARCPolicy
+	if cur.SPFIncludes != "" {
+		for _, part := range strings.Split(cur.SPFIncludes, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				merged.SPFIncludes = append(merged.SPFIncludes, trimmed)
+			}
+		}
 	}
-	if merged.DMARCPct == 0 {
-		merged.DMARCPct = cur.DMARCPct
+	if in.SPFPolicy != nil {
+		merged.SPFPolicy = strings.TrimSpace(*in.SPFPolicy)
 	}
-	if merged.DMARCAdkim == "" {
-		merged.DMARCAdkim = cur.DMARCADKIM
+	if in.SPFIncludes != nil {
+		merged.SPFIncludes = *in.SPFIncludes
 	}
-	if merged.DMARCAspf == "" {
-		merged.DMARCAspf = cur.DMARCASPF
+	if in.DMARCPolicy != nil {
+		merged.DMARCPolicy = strings.TrimSpace(*in.DMARCPolicy)
 	}
+	if in.DMARCPct != nil {
+		merged.DMARCPct = *in.DMARCPct
+	}
+	if in.DMARCAdkim != nil {
+		merged.DMARCAdkim = strings.TrimSpace(*in.DMARCAdkim)
+	}
+	if in.DMARCAspf != nil {
+		merged.DMARCAspf = strings.TrimSpace(*in.DMARCAspf)
+	}
+	if in.DMARCRua != nil {
+		merged.DMARCRua = strings.TrimSpace(*in.DMARCRua)
+	}
+	if in.DMARCRuf != nil {
+		merged.DMARCRuf = strings.TrimSpace(*in.DMARCRuf)
+	}
+	if in.CatchAllTarget != nil {
+		merged.CatchAllTarget = strings.TrimSpace(*in.CatchAllTarget)
+	}
+
 	cleanIncludes := make([]string, 0, len(merged.SPFIncludes))
 	for _, inc := range merged.SPFIncludes {
 		trimmed := strings.TrimSpace(inc)
@@ -555,10 +600,11 @@ func (s *Server) handleMailServerUpdatePolicy(w http.ResponseWriter, r *http.Req
 		cleanIncludes = append(cleanIncludes, normInc)
 	}
 	merged.SPFIncludes = cleanIncludes
-	merged.DMARCRua = strings.TrimSpace(merged.DMARCRua)
-	merged.DMARCRuf = strings.TrimSpace(merged.DMARCRuf)
-	merged.CatchAllTarget = strings.TrimSpace(merged.CatchAllTarget)
 
+	if err := mailserver.ValidateSPFPolicy(merged.SPFPolicy); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err := mailserver.ValidateDMARCPolicy(merged); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return

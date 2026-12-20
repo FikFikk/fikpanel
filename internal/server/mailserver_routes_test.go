@@ -699,3 +699,105 @@ func TestMailServerInstallSSEAndConflict(t *testing.T) {
 		t.Fatalf("isi stream SSE tidak sesuai: %s", sseBody)
 	}
 }
+
+func TestMailServerPolicyPartialUpdateAndClear(t *testing.T) {
+	srv, adminCookie, _, cleanup := newMailServerTestFixture(t)
+	defer cleanup()
+
+	recDom := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recDom, adminMailReq(http.MethodPost, "/api/mailserver/domains",
+		`{"domain":"example.test","webmail_enabled":true}`, adminCookie, true))
+	if recDom.Code != http.StatusCreated {
+		t.Fatalf("POST domain gagal: %d %s", recDom.Code, recDom.Body.String())
+	}
+	var domCreate struct {
+		Domain struct {
+			ID int64 `json:"id"`
+		} `json:"domain"`
+	}
+	if err := json.Unmarshal(recDom.Body.Bytes(), &domCreate); err != nil {
+		t.Fatalf("decode domain gagal: %v", err)
+	}
+	policyPath := fmt.Sprintf("/api/mailserver/domains/%d/policy", domCreate.Domain.ID)
+
+	decodeDomain := func(rec *httptest.ResponseRecorder) store.MailDomain {
+		t.Helper()
+		var resp struct {
+			OK     bool             `json:"ok"`
+			Domain store.MailDomain `json:"domain"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode policy gagal: %v", err)
+		}
+		return resp.Domain
+	}
+
+	// Tetapkan kebijakan awal lengkap.
+	recFull := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recFull, adminMailReq(http.MethodPut, policyPath,
+		`{"spf_policy":"-all","spf_includes":["_spf.google.com"],"dmarc_policy":"quarantine","dmarc_pct":50,"dmarc_adkim":"s","dmarc_aspf":"r","dmarc_rua":"dmarc@example.test","catch_all_target":"catch@example.test","webmail_enabled":true}`,
+		adminCookie, true))
+	if recFull.Code != http.StatusOK {
+		t.Fatalf("PUT policy awal gagal: %d %s", recFull.Code, recFull.Body.String())
+	}
+
+	// 1. Pembaruan parsial webmail_enabled=false harus mempertahankan spf_includes, dmarc_rua, dan catch_all_target.
+	recWebmail := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recWebmail, adminMailReq(http.MethodPut, policyPath, `{"webmail_enabled":false}`, adminCookie, true))
+	if recWebmail.Code != http.StatusOK {
+		t.Fatalf("PUT partial webmail_enabled gagal: %d %s", recWebmail.Code, recWebmail.Body.String())
+	}
+	d1 := decodeDomain(recWebmail)
+	if d1.WebmailEnabled || d1.SPFIncludes != "_spf.google.com" || d1.DMARCRUA != "mailto:dmarc@example.test" || d1.CatchAllTarget != "catch@example.test" {
+		t.Fatalf("pembaruan parsial webmail_enabled menghapus field lain: %+v", d1)
+	}
+
+	// 2. Pembaruan parsial dmarc_policy=reject tetap mempertahankan field kebijakan sebelumnya.
+	recDMARC := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recDMARC, adminMailReq(http.MethodPut, policyPath, `{"dmarc_policy":"reject"}`, adminCookie, true))
+	if recDMARC.Code != http.StatusOK {
+		t.Fatalf("PUT partial dmarc_policy gagal: %d %s", recDMARC.Code, recDMARC.Body.String())
+	}
+	d2 := decodeDomain(recDMARC)
+	if d2.DMARCPolicy != "reject" || d2.SPFIncludes != "_spf.google.com" || d2.DMARCRUA != "mailto:dmarc@example.test" || d2.CatchAllTarget != "catch@example.test" {
+		t.Fatalf("pembaruan parsial dmarc_policy tidak mempertahankan field lama: %+v", d2)
+	}
+
+	// 3. String kosong eksplisit pada catch_all_target harus mengosongkannya tanpa memengaruhi field lain.
+	recClearCatch := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recClearCatch, adminMailReq(http.MethodPut, policyPath, `{"catch_all_target":""}`, adminCookie, true))
+	if recClearCatch.Code != http.StatusOK {
+		t.Fatalf("PUT clear catch_all_target gagal: %d %s", recClearCatch.Code, recClearCatch.Body.String())
+	}
+	d3 := decodeDomain(recClearCatch)
+	if d3.CatchAllTarget != "" || d3.SPFIncludes != "_spf.google.com" || d3.DMARCRUA != "mailto:dmarc@example.test" {
+		t.Fatalf("penghapusan eksplisit catch_all_target tidak sesuai: %+v", d3)
+	}
+
+	// 4. Array kosong eksplisit pada spf_includes harus mengosongkannya tanpa memengaruhi dmarc_rua.
+	recClearInc := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recClearInc, adminMailReq(http.MethodPut, policyPath, `{"spf_includes":[]}`, adminCookie, true))
+	if recClearInc.Code != http.StatusOK {
+		t.Fatalf("PUT clear spf_includes gagal: %d %s", recClearInc.Code, recClearInc.Body.String())
+	}
+	d4 := decodeDomain(recClearInc)
+	if d4.SPFIncludes != "" || d4.DMARCRUA != "mailto:dmarc@example.test" {
+		t.Fatalf("penghapusan eksplisit spf_includes tidak sesuai: %+v", d4)
+	}
+}
+
+func TestMailServerJSONPayloadLimitMessageInKB(t *testing.T) {
+	srv, adminCookie, _, cleanup := newMailServerTestFixture(t)
+	defer cleanup()
+
+	oversizeJSON := `{"domain":"` + strings.Repeat("a", mailJSONLimit+1024) + `.test"}`
+	rec := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(rec, adminMailReq(http.MethodPost, "/api/mailserver/domains", oversizeJSON, adminCookie, true))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("payload JSON >64 KB harus 413, dapat %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "64 KB") || strings.Contains(body, "0 MB") {
+		t.Fatalf("pesan batas payload JSON harus menyebut '64 KB' bukan '0 MB', dapat: %s", body)
+	}
+}
