@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -443,6 +445,7 @@ type fakeMailFetcher struct {
 	messages    map[uint32]*mail.Message
 	attachments map[string][]byte
 	streamErr   map[string]error
+	streamCalls []string
 	page        *mail.ListPage
 }
 
@@ -464,6 +467,7 @@ func (f *fakeMailFetcher) GetMessage(_ context.Context, _ mail.Account, o mail.G
 
 func (f *fakeMailFetcher) StreamAttachment(_ context.Context, _ mail.Account, _ string, uid uint32, partID string, write func(filename, contentType string, body io.Reader) error) error {
 	key := fmt.Sprintf("%d:%s", uid, partID)
+	f.streamCalls = append(f.streamCalls, key)
 	if err, ok := f.streamErr[key]; ok {
 		return err
 	}
@@ -495,6 +499,7 @@ func TestImportDMARCFromMailbox(t *testing.T) {
 				Envelope: mail.Envelope{UID: 3, HasAttachment: true},
 				Attachments: []mail.Attachment{
 					{PartID: "0", Filename: "gagal-unduh.zip"},
+					{PartID: "1", Filename: "terlalu-besar.xml.gz", Size: MaxDMARCCompressedBytes + 1},
 				},
 			},
 		},
@@ -517,11 +522,63 @@ func TestImportDMARCFromMailbox(t *testing.T) {
 	if len(parsed) != 1 || parsed[0].OrgName != "google.com" {
 		t.Fatalf("hasil parse mailbox tidak sesuai: %+v", parsed)
 	}
-	if skipped != 2 {
-		t.Fatalf("diharapkan 2 lampiran dilewati (rusak.xml & gagal-unduh.zip), dapat %d", skipped)
+	if skipped != 3 {
+		t.Fatalf("diharapkan 3 lampiran dilewati (rusak.xml, gagal-unduh.zip & terlalu-besar.xml.gz), dapat %d", skipped)
+	}
+	for _, call := range fetcher.streamCalls {
+		if call == "3:1" {
+			t.Fatal("StreamAttachment tidak boleh dipanggil untuk lampiran dengan att.Size > MaxDMARCCompressedBytes")
+		}
 	}
 
 	if _, _, err := ImportDMARCFromMailbox(context.Background(), nil, mail.Account{}, 10); err == nil {
 		t.Fatal("seharusnya menolak fetcher nil")
 	}
+}
+
+// TestDMARCCountOverflowProtection memastikan jumlah <count> sangat besar tidak pernah wrap menjadi negatif.
+func TestDMARCCountOverflowProtection(t *testing.T) {
+	maxStr := strconv.Itoa(math.MaxInt)
+
+	t.Run("parser menolak overflow total count", func(t *testing.T) {
+		xmlOverflow := fmt.Sprintf(`<feedback>
+  <report_metadata><org_name>google.com</org_name><report_id>ovf-1</report_id></report_metadata>
+  <policy_published><domain>example.com</domain><p>reject</p></policy_published>
+  <record><row><source_ip>192.0.2.1</source_ip><count>%s</count><policy_evaluated><dkim>pass</dkim><spf>fail</spf></policy_evaluated></row></record>
+  <record><row><source_ip>192.0.2.2</source_ip><count>%s</count><policy_evaluated><dkim>pass</dkim><spf>fail</spf></policy_evaluated></row></record>
+</feedback>`, maxStr, maxStr)
+
+		_, err := ParseDMARCReportBytes("overflow.xml", []byte(xmlOverflow))
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "batas integer maksimum") {
+			t.Fatalf("seharusnya mengembalikan error overflow Bahasa Indonesia, dapat: %v", err)
+		}
+	})
+
+	t.Run("agregasi menahan nilai di math.MaxInt tanpa negatif", func(t *testing.T) {
+		day := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC).Unix()
+		recs, err := json.Marshal([]DMARCSourceRecord{
+			{SourceIP: "203.0.113.10", HeaderFrom: "example.com", Count: math.MaxInt, Aligned: true},
+		})
+		if err != nil {
+			t.Fatalf("gagal marshal records overflow: %v", err)
+		}
+		reports := []store.DMARCReport{
+			{OrgName: "google.com", EndTS: day, TotalCount: math.MaxInt, PassCount: math.MaxInt, FailCount: 0, RecordsJSON: string(recs)},
+			{OrgName: "yahoo.com", EndTS: day, TotalCount: math.MaxInt, PassCount: math.MaxInt, FailCount: 0, RecordsJSON: string(recs)},
+		}
+
+		summary := AggregateDMARCSummary(reports)
+		if summary.TotalMessages != math.MaxInt || summary.PassCount != math.MaxInt || summary.FailCount != 0 {
+			t.Fatalf("agregasi total seharusnya jenuh di math.MaxInt tanpa negatif: %+v", summary)
+		}
+		if summary.PassRate != 100 {
+			t.Fatalf("diharapkan pass rate 100, dapat %.2f", summary.PassRate)
+		}
+		if len(summary.DailyTrend) != 1 || summary.DailyTrend[0].Total != math.MaxInt || summary.DailyTrend[0].Pass != math.MaxInt {
+			t.Fatalf("bucket harian tidak boleh negatif: %+v", summary.DailyTrend)
+		}
+		if len(summary.TopSources) != 1 || summary.TopSources[0].TotalCount != math.MaxInt || summary.TopSources[0].PassCount != math.MaxInt {
+			t.Fatalf("sumber teratas tidak boleh negatif: %+v", summary.TopSources)
+		}
+	})
 }

@@ -366,11 +366,18 @@ func parseDMARCXML(data []byte) (DMARCAggregateParsed, error) {
 				if err != nil {
 					return out, err
 				}
-				out.TotalCount += rec.Count
+				var ok bool
+				if out.TotalCount, ok = safeAddInt(out.TotalCount, rec.Count); !ok {
+					return out, errors.New("total count laporan DMARC melebihi batas integer maksimum")
+				}
 				if rec.Aligned {
-					out.PassCount += rec.Count
+					if out.PassCount, ok = safeAddInt(out.PassCount, rec.Count); !ok {
+						return out, errors.New("pass count laporan DMARC melebihi batas integer maksimum")
+					}
 				} else {
-					out.FailCount += rec.Count
+					if out.FailCount, ok = safeAddInt(out.FailCount, rec.Count); !ok {
+						return out, errors.New("fail count laporan DMARC melebihi batas integer maksimum")
+					}
 				}
 				out.Records = append(out.Records, rec)
 			default:
@@ -426,6 +433,26 @@ finishRoot:
 	out.PolicySP = strings.ToLower(strings.TrimSpace(policy.SP))
 
 	return out, nil
+}
+
+// safeAddInt menjumlahkan dua bilangan non-negatif dan mengembalikan false bila terjadi overflow int.
+func safeAddInt(a, b int) (int, bool) {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if b > math.MaxInt-a {
+		return math.MaxInt, false
+	}
+	return a + b, true
+}
+
+// saturatingAddInt menjumlahkan dua bilangan non-negatif dan menahan hasil di math.MaxInt saat overflow.
+func saturatingAddInt(a, b int) int {
+	sum, _ := safeAddInt(a, b)
+	return sum
 }
 
 // convertDMARCRecord memetakan elemen XML <record> ke DMARCSourceRecord beserta evaluasi alignment RFC 7489.
@@ -486,9 +513,9 @@ func AggregateDMARCSummary(reports []store.DMARCReport) DMARCAnalyticsSummary {
 		pass := max(r.PassCount, 0)
 		fail := max(r.FailCount, 0)
 
-		summary.TotalMessages += total
-		summary.PassCount += pass
-		summary.FailCount += fail
+		summary.TotalMessages = saturatingAddInt(summary.TotalMessages, total)
+		summary.PassCount = saturatingAddInt(summary.PassCount, pass)
+		summary.FailCount = saturatingAddInt(summary.FailCount, fail)
 
 		if org := strings.ToLower(strings.TrimSpace(r.OrgName)); org != "" {
 			orgs[org] = struct{}{}
@@ -505,9 +532,9 @@ func AggregateDMARCSummary(reports []store.DMARCReport) DMARCAnalyticsSummary {
 				bucket = &DMARCDailyBucket{Date: dateKey}
 				dailyMap[dateKey] = bucket
 			}
-			bucket.Total += total
-			bucket.Pass += pass
-			bucket.Fail += fail
+			bucket.Total = saturatingAddInt(bucket.Total, total)
+			bucket.Pass = saturatingAddInt(bucket.Pass, pass)
+			bucket.Fail = saturatingAddInt(bucket.Fail, fail)
 		}
 
 		if strings.TrimSpace(r.RecordsJSON) == "" {
@@ -531,11 +558,11 @@ func AggregateDMARCSummary(reports []store.DMARCReport) DMARCAnalyticsSummary {
 				}
 				sourceMap[key] = agg
 			}
-			agg.TotalCount += cnt
+			agg.TotalCount = saturatingAddInt(agg.TotalCount, cnt)
 			if rec.Aligned {
-				agg.PassCount += cnt
+				agg.PassCount = saturatingAddInt(agg.PassCount, cnt)
 			} else {
-				agg.FailCount += cnt
+				agg.FailCount = saturatingAddInt(agg.FailCount, cnt)
 			}
 			if agg.Disposition == "" && rec.Disposition != "" {
 				agg.Disposition = strings.ToLower(strings.TrimSpace(rec.Disposition))
@@ -649,6 +676,11 @@ func ImportDMARCFromMailbox(ctx context.Context, fetcher MailAttachmentFetcher, 
 				return parsed, skipped, err
 			}
 			if !isDMARCAttachmentName(att.Filename) {
+				continue
+			}
+			// Hindari unduhan penuh body IMAP bila metadata ukuran lampiran sudah melampaui batas.
+			if att.Size > MaxDMARCCompressedBytes {
+				skipped++
 				continue
 			}
 
