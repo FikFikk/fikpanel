@@ -2,6 +2,8 @@ package mailserver
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +52,33 @@ func captureVhostState(path string) (vhostFileState, error) {
 	}, nil
 }
 
+// createAtomicSymlink membuat symlink sementara lalu mengganti tujuan secara atomik agar tautan lama tetap utuh bila gagal.
+func createAtomicSymlink(target, linkPath string) error {
+	if fi, err := os.Lstat(linkPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if existing, readErr := os.Readlink(linkPath); readErr == nil && existing == target {
+				return nil
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("gagal memeriksa tautan vhost %s: %w", linkPath, err)
+	}
+
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("gagal membangkitkan nama symlink sementara: %w", err)
+	}
+	tmpLink := filepath.Join(filepath.Dir(linkPath), ".fikpanel-link-"+hex.EncodeToString(suffix[:]))
+	if err := os.Symlink(target, tmpLink); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpLink, linkPath); err != nil {
+		_ = os.Remove(tmpLink)
+		return fmt.Errorf("gagal mengganti tautan vhost %s secara atomik: %w", linkPath, err)
+	}
+	return nil
+}
+
 // restoreVhostState mengembalikan berkas atau symlink vhost ke snapshot sebelumnya.
 func restoreVhostState(path string, state vhostFileState) error {
 	if !state.exists {
@@ -59,8 +88,7 @@ func restoreVhostState(path string, state vhostFileState) error {
 		return nil
 	}
 	if state.isSymlink {
-		_ = os.Remove(path)
-		return os.Symlink(state.linkTarget, path)
+		return createAtomicSymlink(state.linkTarget, path)
 	}
 	perm := state.perm
 	if perm == 0 {
@@ -69,22 +97,21 @@ func restoreVhostState(path string, state vhostFileState) error {
 	return WriteFileAtomic(path, state.content, perm)
 }
 
-// createVhostLink menautkan vhost dari sites-available ke sites-enabled; di Windows tanpa hak symlink memakai salinan atomik.
-func createVhostLink(availPath, enabPath string, content []byte) error {
-	if fi, err := os.Lstat(enabPath); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			if target, readErr := os.Readlink(enabPath); readErr == nil && target == availPath {
-				return nil
-			}
-		}
-		if err := os.Remove(enabPath); err != nil {
-			return fmt.Errorf("gagal mengganti tautan vhost lama %s: %w", enabPath, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("gagal memeriksa tautan vhost %s: %w", enabPath, err)
+// rollbackVhost memulihkan sites-enabled dan sites-available ke snapshot sebelumnya serta menggabungkan seluruh error rollback.
+func rollbackVhost(enabPath string, prevEnab vhostFileState, availPath string, prevAvail vhostFileState) error {
+	var errs []error
+	if err := restoreVhostState(enabPath, prevEnab); err != nil {
+		errs = append(errs, fmt.Errorf("gagal memulihkan %s: %w", filepath.Base(enabPath), err))
 	}
+	if err := restoreVhostState(availPath, prevAvail); err != nil {
+		errs = append(errs, fmt.Errorf("gagal memulihkan %s: %w", filepath.Base(availPath), err))
+	}
+	return errors.Join(errs...)
+}
 
-	err := os.Symlink(availPath, enabPath)
+// createVhostLink menautkan vhost dari sites-available ke sites-enabled secara atomik; di Windows tanpa hak symlink memakai salinan atomik.
+func createVhostLink(availPath, enabPath string, content []byte) error {
+	err := createAtomicSymlink(availPath, enabPath)
 	if err == nil {
 		return nil
 	}
@@ -268,7 +295,9 @@ func WriteWebmailNginxVhost(ctx context.Context, paths OSPaths, runner CommandRu
 		return "", fmt.Errorf("gagal menulis vhost webmail Nginx: %w", err)
 	}
 	if err := createVhostLink(availPath, enabPath, confBytes); err != nil {
-		_ = restoreVhostState(availPath, prevAvail)
+		if rbErr := rollbackVhost(enabPath, prevEnab, availPath, prevAvail); rbErr != nil {
+			return "", fmt.Errorf("%w (rollback vhost gagal: %v)", err, rbErr)
+		}
 		return "", err
 	}
 
@@ -277,9 +306,13 @@ func WriteWebmailNginxVhost(ctx context.Context, paths OSPaths, runner CommandRu
 	}
 
 	if out, err := runner.Run(ctx, "nginx", "-t"); err != nil {
-		_ = restoreVhostState(enabPath, prevEnab)
-		_ = restoreVhostState(availPath, prevAvail)
 		msg := strings.TrimSpace(string(out))
+		if rbErr := rollbackVhost(enabPath, prevEnab, availPath, prevAvail); rbErr != nil {
+			if msg != "" {
+				return "", fmt.Errorf("pengujian nginx -t gagal (%s: %w) dan rollback vhost gagal: %v", msg, err, rbErr)
+			}
+			return "", fmt.Errorf("pengujian nginx -t gagal (%w) dan rollback vhost gagal: %v", err, rbErr)
+		}
 		if msg != "" {
 			return "", fmt.Errorf("pengujian nginx -t gagal dan vhost webmail telah di-rollback: %s: %w", msg, err)
 		}

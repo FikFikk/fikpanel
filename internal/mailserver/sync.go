@@ -213,6 +213,14 @@ func DiscoverSNICerts(paths OSPaths, domains []store.MailDomain) []SNICertPair {
 	return pairs
 }
 
+// chmodIfExists mengatur izin berkas bila tersedia dan mengembalikan error bila gagal selain ErrNotExist.
+func chmodIfExists(path string, perm os.FileMode) error {
+	if err := os.Chmod(path, perm); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("gagal mengatur izin %04o pada %s: %w", perm, filepath.Base(path), err)
+	}
+	return nil
+}
+
 // SyncMailMaps memvalidasi seluruh entitas email, menulis peta Postfix/Dovecot/Rspamd secara atomik, menjalankan postmap, dan me-reload layanan terkait.
 func SyncMailMaps(
 	ctx context.Context,
@@ -349,6 +357,9 @@ func SyncMailMaps(
 		if !ok {
 			return fmt.Errorf("mailbox %s merujuk pada domain ID %d yang tidak ditemukan", email, m.DomainID)
 		}
+		if domName != nd.name {
+			return fmt.Errorf("domain mailbox %s tidak cocok dengan domain ID %d (%s)", email, m.DomainID, nd.name)
+		}
 		if !nd.raw.Active || !m.Active {
 			continue
 		}
@@ -368,7 +379,7 @@ func SyncMailMaps(
 	}
 
 	for _, a := range aliases {
-		_, _, srcEmail, err := NormalizeEmail(a.SourceEmail)
+		_, srcDom, srcEmail, err := NormalizeEmail(a.SourceEmail)
 		if err != nil {
 			return fmt.Errorf("alamat sumber alias %q tidak valid: %w", a.SourceEmail, err)
 		}
@@ -380,6 +391,9 @@ func SyncMailMaps(
 		nd, ok := domainsByID[a.DomainID]
 		if !ok {
 			return fmt.Errorf("alias %s merujuk pada domain ID %d yang tidak ditemukan", srcEmail, a.DomainID)
+		}
+		if srcDom != nd.name {
+			return fmt.Errorf("domain sumber alias %s tidak cocok dengan domain ID %d (%s)", srcEmail, a.DomainID, nd.name)
 		}
 		if !nd.raw.Active || !a.Active {
 			continue
@@ -453,7 +467,6 @@ func SyncMailMaps(
 		_ = os.Remove(saslPasswdPath)
 		_ = os.Remove(saslPasswdPath + ".db")
 	}
-	hashMaps = append(hashMaps, sniMapsPath)
 
 	if runner == nil {
 		return nil
@@ -468,8 +481,22 @@ func SyncMailMaps(
 			return fmt.Errorf("gagal mengompilasi peta Postfix %s: %w", filepath.Base(mapPath), err)
 		}
 		if mapPath == saslPasswdPath {
-			_ = os.Chmod(saslPasswdPath+".db", 0600)
+			if err := chmodIfExists(saslPasswdPath+".db", 0600); err != nil {
+				return err
+			}
 		}
+	}
+
+	// Kompilasi sni_maps wajib memakai postmap -F agar Postfix 3.4+ menyematkan isi PEM cert dan key.
+	if out, err := runner.Run(ctx, "postmap", "-F", "hash:"+sniMapsPath); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("gagal mengompilasi peta SNI Postfix %s: %s: %w", filepath.Base(sniMapsPath), msg, err)
+		}
+		return fmt.Errorf("gagal mengompilasi peta SNI Postfix %s: %w", filepath.Base(sniMapsPath), err)
+	}
+	if err := chmodIfExists(sniMapsPath+".db", 0600); err != nil {
+		return err
 	}
 
 	// Reload layanan bersifat non-fatal agar lingkungan tanpa systemd atau layanan belum berjalan tidak menggagalkan sinkronisasi peta.

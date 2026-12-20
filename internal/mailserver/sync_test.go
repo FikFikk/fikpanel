@@ -118,7 +118,23 @@ func TestWriteFileAtomicRejectsSymlinkAndInvalidPath(t *testing.T) {
 func TestSyncMailMapsFull(t *testing.T) {
 	paths := newTempOSPaths(t)
 	certPath, keyPath := writeDummyCertPair(t, paths.LetsEncryptDir, "mail.alpha.example")
-	runner := &mockCommandRunner{}
+	saslDBPath := filepath.Join(paths.MailConfigDir, "sasl_passwd.db")
+	sniDBPath := filepath.Join(paths.MailConfigDir, "sni_maps.db")
+	runner := &mockCommandRunner{
+		fn: func(name string, args ...string) ([]byte, error) {
+			if name == "postmap" && len(args) == 1 && args[0] == filepath.Join(paths.MailConfigDir, "sasl_passwd") {
+				if err := os.WriteFile(saslDBPath, []byte("db"), 0644); err != nil {
+					return nil, err
+				}
+			}
+			if name == "postmap" && len(args) == 2 && args[0] == "-F" && strings.HasPrefix(args[1], "hash:") {
+				if err := os.WriteFile(sniDBPath, []byte("db"), 0644); err != nil {
+					return nil, err
+				}
+			}
+			return nil, nil
+		},
+	}
 
 	dkimKeyAlpha := filepath.ToSlash(filepath.Join(paths.RspamdDKIMDir, "alpha.example", "fp202612.key"))
 	domains := []store.MailDomain{
@@ -283,6 +299,12 @@ func TestSyncMailMapsFull(t *testing.T) {
 		if fi, err := os.Stat(filepath.Join(paths.MailConfigDir, "sasl_passwd")); err != nil || fi.Mode().Perm() != 0600 {
 			t.Fatalf("izin sasl_passwd harus 0600, didapat: %v err=%v", fi.Mode().Perm(), err)
 		}
+		if fi, err := os.Stat(saslDBPath); err != nil || fi.Mode().Perm() != 0600 {
+			t.Fatalf("izin sasl_passwd.db harus 0600, didapat: %v err=%v", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Stat(sniDBPath); err != nil || fi.Mode().Perm() != 0600 {
+			t.Fatalf("izin sni_maps.db harus 0600, didapat: %v err=%v", fi.Mode().Perm(), err)
+		}
 		if fi, err := os.Stat(filepath.Join(paths.MailConfigDir, "users")); err != nil || fi.Mode().Perm() != 0640 {
 			t.Fatalf("izin users harus 0640, didapat: %v err=%v", fi.Mode().Perm(), err)
 		}
@@ -297,7 +319,7 @@ func TestSyncMailMapsFull(t *testing.T) {
 		{name: "postmap", args: []string{filepath.Join(paths.MailConfigDir, "valias")}},
 		{name: "postmap", args: []string{filepath.Join(paths.MailConfigDir, "sender_login")}},
 		{name: "postmap", args: []string{filepath.Join(paths.MailConfigDir, "sasl_passwd")}},
-		{name: "postmap", args: []string{filepath.Join(paths.MailConfigDir, "sni_maps")}},
+		{name: "postmap", args: []string{"-F", "hash:" + filepath.Join(paths.MailConfigDir, "sni_maps")}},
 		{name: "systemctl", args: []string{"reload", "postfix"}},
 		{name: "systemctl", args: []string{"reload", "dovecot"}},
 		{name: "systemctl", args: []string{"reload", "rspamd"}},
@@ -384,6 +406,16 @@ func TestSyncMailMapsValidationAndPostmapFailure(t *testing.T) {
 			domains: validDomains,
 			relay:   &store.MailRelayConfig{Host: "smtp.example.com", Port: 587, Username: "user:bad", Password: "pw"},
 		},
+		{
+			name:      "domain mailbox tidak cocok dengan domain_id",
+			domains:   validDomains,
+			mailboxes: []store.MailMailbox{{ID: 1, DomainID: 1, Email: "a@other.example", PasswordHash: validHash, Active: true}},
+		},
+		{
+			name:    "domain sumber alias tidak cocok dengan domain_id",
+			domains: validDomains,
+			aliases: []store.MailAlias{{ID: 1, DomainID: 1, SourceEmail: "a@other.example", DestinationEmail: "b@example.com", Active: true}},
+		},
 	}
 
 	for _, tc := range cases {
@@ -392,6 +424,23 @@ func TestSyncMailMapsValidationAndPostmapFailure(t *testing.T) {
 				t.Fatalf("kasus %s seharusnya ditolak", tc.name)
 			}
 		})
+	}
+
+	sniFailRunner := &mockCommandRunner{
+		fn: func(name string, args ...string) ([]byte, error) {
+			if name == "postmap" && len(args) == 2 && args[0] == "-F" && strings.HasPrefix(args[1], "hash:") {
+				return []byte("pem error"), errors.New("exit status 1")
+			}
+			return nil, nil
+		},
+	}
+	if err := SyncMailMaps(context.Background(), paths, sniFailRunner, validDomains, nil, nil, nil, ""); err == nil || !strings.Contains(err.Error(), "sni_maps") {
+		t.Fatalf("seharusnya mengembalikan error postmap -F sni_maps, didapat: %v", err)
+	}
+	for _, call := range sniFailRunner.calls {
+		if call.name == "systemctl" {
+			t.Fatal("systemctl reload tidak boleh dijalankan bila postmap -F sni_maps gagal")
+		}
 	}
 
 	runner := &mockCommandRunner{
@@ -670,6 +719,59 @@ func TestWriteAndRemoveWebmailNginxVhostWithRollback(t *testing.T) {
 	}
 	if _, err := os.Lstat(newEnab); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("tautan vhost baru seharusnya dihapus saat rollback, err=%v", err)
+	}
+
+	// Uji error rollback dilaporkan eksplisit bila pemulihan sites-enabled gagal saat nginx -t gagal.
+	rbFailRunner := &mockCommandRunner{
+		fn: func(name string, args ...string) ([]byte, error) {
+			if name == "nginx" && len(args) > 0 && args[0] == "-t" {
+				rbTarget := filepath.Join(paths.NginxEnabDir, "fikpanel-webmail-broken.example.conf")
+				_ = os.Remove(rbTarget)
+				_ = os.MkdirAll(filepath.Join(rbTarget, "nested"), 0750)
+				return []byte("syntax error"), errors.New("exit status 1")
+			}
+			return nil, nil
+		},
+	}
+	_, rbErr := WriteWebmailNginxVhost(context.Background(), paths, rbFailRunner, "broken.example", "webmail.broken.example", 8080)
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "rollback vhost gagal") || strings.Contains(rbErr.Error(), "telah di-rollback") {
+		t.Fatalf("error rollback seharusnya dilaporkan eksplisit tanpa klaim rollback sukses, didapat: %v", rbErr)
+	}
+
+	// Uji rollbackVhost menggabungkan error pemulihan kedua berkas dan createAtomicSymlink tidak menghapus berkas lama/meninggalkan temp symlink saat gagal.
+	preserveDir := t.TempDir()
+	preserveFile := filepath.Join(preserveDir, "existing.conf")
+	if err := os.WriteFile(preserveFile, []byte("tetap-utuh"), 0644); err != nil {
+		t.Fatalf("gagal menulis berkas preservasi: %v", err)
+	}
+	linkTarget := filepath.Join(preserveDir, "target.conf")
+	if err := os.WriteFile(linkTarget, []byte("target-baru"), 0644); err != nil {
+		t.Fatalf("gagal menulis target symlink: %v", err)
+	}
+	if err := createAtomicSymlink(linkTarget, preserveFile); err != nil {
+		if got := mustReadString(t, preserveFile); got != "tetap-utuh" {
+			t.Fatalf("berkas lama seharusnya tidak terhapus saat pembuatan symlink gagal, didapat: %q", got)
+		}
+	} else {
+		if fi, statErr := os.Lstat(preserveFile); statErr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("tujuan seharusnya berupa symlink atomik bila os.Symlink berhasil: fi=%v err=%v", fi, statErr)
+		}
+	}
+	if entries, readErr := os.ReadDir(preserveDir); readErr == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".fikpanel-link-") {
+				t.Fatalf("berkas symlink sementara tertinggal: %s", e.Name())
+			}
+		}
+	}
+	nonEmptyAvail := filepath.Join(paths.NginxAvailDir, "fikpanel-webmail-avail.example.conf")
+	if err := os.MkdirAll(filepath.Join(nonEmptyAvail, "nested"), 0750); err != nil {
+		t.Fatalf("gagal membuat direktori uji rollback: %v", err)
+	}
+	nonEmptyEnab := filepath.Join(paths.NginxEnabDir, "fikpanel-webmail-broken.example.conf")
+	joinedErr := rollbackVhost(nonEmptyEnab, vhostFileState{}, nonEmptyAvail, vhostFileState{})
+	if joinedErr == nil || !strings.Contains(joinedErr.Error(), filepath.Base(nonEmptyEnab)) || !strings.Contains(joinedErr.Error(), filepath.Base(nonEmptyAvail)) {
+		t.Fatalf("rollbackVhost seharusnya menggabungkan error kedua berkas, didapat: %v", joinedErr)
 	}
 
 	// Uji penghapusan vhost yang valid.
