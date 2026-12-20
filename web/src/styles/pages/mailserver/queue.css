@@ -116,6 +116,70 @@
       user-select: none;
     }
 
+    .q-lines-select {
+      width: auto;
+      min-width: 120px;
+    }
+
+    .q-log-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .q-search-wrap {
+      min-width: 220px;
+      flex: 1;
+      max-width: 320px;
+    }
+
+    .q-search-wrap .input {
+      padding-right: 2rem;
+    }
+
+    .q-cell-mono {
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      word-break: break-all;
+    }
+
+    .q-align-right {
+      text-align: right;
+    }
+
+    .q-log-pre {
+      margin: 0;
+      font: inherit;
+    }
+
+    .q-log-empty {
+      padding: var(--space-4);
+      text-align: center;
+      color: var(--text-subtle);
+      font-size: var(--text-xs);
+    }
+
+    .q-clear-btn {
+      position: absolute;
+      right: var(--space-1);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-subtle);
+      cursor: pointer;
+
+      &:hover {
+        color: var(--text);
+        background: var(--bg-hover);
+      }
+    }
+
     @media (max-width: 640px) {
       .q-card {
         padding: var(--space-4);
