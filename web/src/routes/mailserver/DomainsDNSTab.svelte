@@ -100,6 +100,7 @@
   let dnsError = $state('');
   let dnsAbort: AbortController | null = null;
   let dnsSeq = 0;
+  let destroyed = false;
 
   // State aksi toolbar DNS
   let syncingCF = $state(false);
@@ -223,6 +224,10 @@
     if (dom.id !== hydratedDomainId) {
       hydratedDomainId = dom.id;
       hydratePolicyForm(dom);
+      // Kosongkan data DNS & hasil sinkronisasi domain sebelumnya agar tidak tampil sekilas saat berpindah
+      dnsRecords = [];
+      dnsHealth = null;
+      dnsError = '';
       cfSyncResult = null;
       void fetchDomainDNS(dom.id, false);
     } else if (!policyDirty) {
@@ -231,6 +236,7 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
     dnsAbort?.abort();
     if (copyTimer) clearTimeout(copyTimer);
   });
@@ -468,74 +474,96 @@
 
   // Handler toolbar aksi DNS / Cloudflare / Webmail Vhost / TLS / DKIM
   async function handleSyncCloudflare() {
-    if (!selectedDomain || syncingCF) return;
+    const target = selectedDomain;
+    if (!target || syncingCF) return;
     syncingCF = true;
     cfSyncResult = null;
     try {
-      const res = await mailserverApi.syncCloudflare(selectedDomain.id);
-      cfSyncResult = res.result;
+      const res = await mailserverApi.syncCloudflare(target.id);
+      if (destroyed) return;
       toast.success(
         `Sinkronisasi Cloudflare selesai (${res.result.created} dibuat, ${res.result.updated} diperbarui).`
       );
-      void fetchDomainDNS(selectedDomain.id, false);
+      if (selectedDomainId === target.id) {
+        cfSyncResult = res.result;
+        void fetchDomainDNS(target.id, false);
+      }
     } catch (err) {
-      toast.error(extractError(err, 'Gagal menyinkronkan record DNS ke Cloudflare.'));
+      if (!destroyed) {
+        toast.error(extractError(err, 'Gagal menyinkronkan record DNS ke Cloudflare.'));
+      }
     } finally {
-      syncingCF = false;
+      if (!destroyed) syncingCF = false;
     }
   }
 
   async function handleSyncWebmailVhost() {
-    if (!selectedDomain || syncingVhost) return;
+    const target = selectedDomain;
+    if (!target || syncingVhost) return;
     syncingVhost = true;
     try {
-      const res = await mailserverApi.syncWebmailVhost(selectedDomain.id);
-      toast.success(`Vhost webmail aktif: ${res.webmail_url || selectedDomain.webmail_hostname}`);
+      const res = await mailserverApi.syncWebmailVhost(target.id);
+      if (destroyed) return;
+      toast.success(`Vhost webmail aktif: ${res.webmail_url || target.webmail_hostname}`);
       onDomainsChanged();
     } catch (err) {
-      toast.error(extractError(err, 'Gagal menyinkronkan vhost Nginx webmail.'));
+      if (!destroyed) {
+        toast.error(extractError(err, 'Gagal menyinkronkan vhost Nginx webmail.'));
+      }
     } finally {
-      syncingVhost = false;
+      if (!destroyed) syncingVhost = false;
     }
   }
 
   async function handleIssueTLS() {
-    if (!selectedDomain || issuingTLS) return;
+    const target = selectedDomain;
+    if (!target || issuingTLS) return;
     issuingTLS = true;
     try {
-      const res = await mailserverApi.issueTLS(selectedDomain.id);
+      const res = await mailserverApi.issueTLS(target.id);
+      if (destroyed) return;
       toast.success(
         `Sertifikat TLS mail & webmail terbit (berlaku hingga ${formatDate(res.expires_at)}).`
       );
       onDomainsChanged();
-      void fetchDomainDNS(selectedDomain.id, false);
+      if (selectedDomainId === target.id) {
+        void fetchDomainDNS(target.id, false);
+      }
     } catch (err) {
-      toast.error(extractError(err, 'Gagal menerbitkan sertifikat TLS mail & webmail.'));
+      if (!destroyed) {
+        toast.error(extractError(err, 'Gagal menerbitkan sertifikat TLS mail & webmail.'));
+      }
     } finally {
-      issuingTLS = false;
+      if (!destroyed) issuingTLS = false;
     }
   }
 
   async function handleRotateDKIM() {
-    if (!selectedDomain || rotatingDKIM) return;
+    const target = selectedDomain;
+    if (!target || rotatingDKIM) return;
     const confirmed = await confirmDialog({
-      title: `Rotasi Kunci DKIM untuk ${selectedDomain.domain}?`,
+      title: `Rotasi Kunci DKIM untuk ${target.domain}?`,
       message:
         'FikPanel menerapkan rotasi selector zero-downtime: pasangan kunci dan selector DKIM baru akan dibuat sementara kunci lama tetap tersedia agar email di antrean tidak gagal verifikasi. Setelah rotasi, sinkronkan record TXT DKIM baru ke DNS/Cloudflare.',
       confirmText: 'Rotasi Kunci DKIM',
     });
-    if (!confirmed) return;
+    if (!confirmed || destroyed) return;
 
     rotatingDKIM = true;
     try {
-      const res = await mailserverApi.rotateDKIM(selectedDomain.id);
+      const res = await mailserverApi.rotateDKIM(target.id);
+      if (destroyed) return;
       toast.success(`Kunci DKIM berhasil dirotasi ke selector "${res.domain.dkim_selector}".`);
       onDomainsChanged();
-      void fetchDomainDNS(selectedDomain.id, false);
+      if (selectedDomainId === target.id) {
+        void fetchDomainDNS(target.id, false);
+      }
     } catch (err) {
-      toast.error(extractError(err, 'Gagal merotasi kunci DKIM.'));
+      if (!destroyed) {
+        toast.error(extractError(err, 'Gagal merotasi kunci DKIM.'));
+      }
     } finally {
-      rotatingDKIM = false;
+      if (!destroyed) rotatingDKIM = false;
     }
   }
 
@@ -565,12 +593,13 @@
   }
 
   async function handleSavePolicy() {
-    if (!selectedDomain || savingPolicy) return;
+    const target = selectedDomain;
+    if (!target || savingPolicy) return;
     if (!validatePolicyForm()) return;
 
     savingPolicy = true;
     try {
-      const res = await mailserverApi.updateDomainPolicy(selectedDomain.id, {
+      const res = await mailserverApi.updateDomainPolicy(target.id, {
         spf_policy: spfPolicy,
         spf_includes: parsedIncludes.valid,
         dmarc_policy: dmarcPolicy,
@@ -582,17 +611,22 @@
         catch_all_target: catchAllTarget.trim(),
         webmail_enabled: webmailEnabled,
       });
-      dnsRecords = res.records ?? dnsRecords;
-      hydratePolicyForm(res.domain);
+      if (destroyed) return;
       toast.success(
         `Kebijakan SPF & DMARC ${res.domain.domain} disimpan (p=${res.domain.dmarc_policy}, pct=${res.domain.dmarc_pct}%).`
       );
+      if (selectedDomainId === target.id) {
+        dnsRecords = res.records ?? dnsRecords;
+        hydratePolicyForm(res.domain);
+        void fetchDomainDNS(target.id, false);
+      }
       onDomainsChanged();
-      void fetchDomainDNS(selectedDomain.id, false);
     } catch (err) {
-      toast.error(extractError(err, 'Gagal menyimpan kebijakan SPF & DMARC.'));
+      if (!destroyed) {
+        toast.error(extractError(err, 'Gagal menyimpan kebijakan SPF & DMARC.'));
+      }
     } finally {
-      savingPolicy = false;
+      if (!destroyed) savingPolicy = false;
     }
   }
 </script>

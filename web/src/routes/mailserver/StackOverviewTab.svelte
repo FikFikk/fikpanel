@@ -52,10 +52,11 @@
   let startingInstall = $state(false);
   let logContainerEl = $state<HTMLPreElement | null>(null);
   let stopInstallStream: (() => void) | null = null;
+  let destroyed = false;
 
   // State form SMTP Relay Host (Smart Host)
   let relayHost = $state('');
-  let relayPort = $state('587');
+  let relayPort = $state<number | null>(587);
   let relayUsername = $state('');
   let relayPassword = $state('');
   let relayClearPassword = $state(false);
@@ -84,13 +85,14 @@
   $effect(() => {
     if (relayDirty || !activeStatus) return;
     relayHost = activeStatus.relay_host ?? '';
-    relayPort = String(activeStatus.relay_port && activeStatus.relay_port > 0 ? activeStatus.relay_port : 587);
+    relayPort = activeStatus.relay_port && activeStatus.relay_port > 0 ? activeStatus.relay_port : 587;
     relayUsername = activeStatus.relay_username ?? '';
     relayPassword = '';
     relayClearPassword = false;
   });
 
   onDestroy(() => {
+    destroyed = true;
     stopInstallStream?.();
     stopInstallStream = null;
   });
@@ -145,6 +147,7 @@
     testingPort25 = true;
     try {
       const fresh = await mailserverApi.getStatus(true);
+      if (destroyed) return;
       probedStatus = fresh;
       if (fresh.port25_open === true) {
         toast.success('Port 25 keluar terbuka — server dapat mengirim email langsung.');
@@ -170,7 +173,7 @@
           'Postfix, Dovecot, dan Rspamd sudah terpasang. Menjalankan ulang instalasi akan memperbarui paket dan menulis ulang blok konfigurasi terkelola FikPanel.',
         confirmText: 'Jalankan Install Ulang',
       });
-      if (!confirmed) return;
+      if (!confirmed || destroyed) return;
     }
 
     startingInstall = true;
@@ -181,17 +184,20 @@
 
     try {
       const res = await mailserverApi.startInstall();
+      if (destroyed) return;
       installTaskId = res.task_id;
       installPhase = 'running';
 
       stopInstallStream?.();
       stopInstallStream = mailserverApi.streamInstall(res.task_id, {
         onLog: (line) => {
+          if (destroyed) return;
           installLogs = [...installLogs, line];
           void scrollLogToBottom();
         },
         onDone: (evt) => {
           stopInstallStream = null;
+          if (destroyed) return;
           if (evt.status === 'success') {
             installPhase = 'success';
             toast.success('Instalasi stack Mail Server selesai.');
@@ -204,22 +210,25 @@
           }
           void scrollLogToBottom();
         },
-        onError: () => {
-          if (installPhase === 'running') {
-            stopInstallStream?.();
-            stopInstallStream = null;
-            installPhase = 'failed';
-            installError = 'Koneksi stream log instalasi terputus sebelum proses selesai.';
-            toast.error(installError);
-          }
+        onError: (ev) => {
+          if (destroyed || installPhase !== 'running') return;
+          // Abaikan gangguan sementara saat EventSource masih mencoba reconnect (CONNECTING)
+          const target = ev.target as EventSource | null;
+          if (!target || target.readyState !== EventSource.CLOSED) return;
+          stopInstallStream?.();
+          stopInstallStream = null;
+          installPhase = 'failed';
+          installError = 'Koneksi stream log instalasi terputus sebelum proses selesai.';
+          toast.error(installError);
         },
       });
     } catch (err) {
+      if (destroyed) return;
       installPhase = 'failed';
       installError = extractError(err, 'Gagal memulai instalasi stack Mail Server.');
       toast.error(installError);
     } finally {
-      startingInstall = false;
+      if (!destroyed) startingInstall = false;
     }
   }
 
@@ -231,7 +240,7 @@
   function validateRelayForm(): UpdateRelayInput | null {
     const errors: typeof relayErrors = {};
     const host = relayHost.trim();
-    const portNum = Number.parseInt(relayPort.trim(), 10);
+    const portNum = relayPort === null || relayPort === undefined ? Number.NaN : Number(relayPort);
     const username = relayUsername.trim();
     const password = relayPassword.trim();
 
@@ -274,8 +283,9 @@
     savingRelay = true;
     try {
       const res = await mailserverApi.updateRelay(payload);
+      if (destroyed) return;
       relayHost = res.relay.host;
-      relayPort = String(res.relay.port || 587);
+      relayPort = res.relay.port || 587;
       relayUsername = res.relay.username;
       relayPassword = '';
       relayClearPassword = false;
@@ -301,7 +311,7 @@
       confirmText: 'Hapus Relay',
       tone: 'danger',
     });
-    if (!ok) return;
+    if (!ok || destroyed) return;
 
     removingRelay = true;
     try {
@@ -313,8 +323,9 @@
         clear_password: true,
         use_tls: true,
       });
+      if (destroyed) return;
       relayHost = '';
-      relayPort = '587';
+      relayPort = 587;
       relayUsername = '';
       relayPassword = '';
       relayClearPassword = false;
