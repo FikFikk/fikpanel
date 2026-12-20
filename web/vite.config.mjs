@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import viteCompression from 'vite-plugin-compression';
@@ -27,12 +28,22 @@ export default defineConfig({
         target: 'http://127.0.0.1:1405',
         changeOrigin: true,
         ws: true,
+      },
+      '/webmail/api': {
+        target: 'http://127.0.0.1:1405',
+        changeOrigin: true,
       }
     }
   },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    target: 'esnext'
+    target: 'esnext',
+    rollupOptions: {
+      input: {
+        main: resolve(__dirname, 'index.html'),
+        webmail: resolve(__dirname, 'webmail/index.html'),
+      },
+    },
   }
 });
