@@ -3,15 +3,14 @@
   import ConfirmHost from '../lib/components/ui/ConfirmHost.svelte';
   import ToastHost from '../lib/components/ui/ToastHost.svelte';
   import { confirmDialog, confirmState, promptDialog } from '../lib/stores/confirm.svelte';
-  import { setTheme } from '../lib/stores/theme.svelte';
   import { formatBytes, formatDateTime, formatRelative } from '../lib/utils/format';
   import { formatAddressList } from '../lib/mail/compose';
   import { splitLinks } from '../lib/mail/linkify';
   import type { MailEnvelope, MailFolder } from '../lib/mail/types';
-  import MailFrame from '../routes/mail/MailFrame.svelte';
   import { webmailAttachmentUrl } from '../lib/webmail/client';
   import { WebmailState } from '../lib/webmail/state.svelte';
   import WebmailComposeModal from './WebmailComposeModal.svelte';
+  import WebmailFrame from './WebmailFrame.svelte';
   import WebmailLogin from './WebmailLogin.svelte';
   import WebmailSettingsModal from './WebmailSettingsModal.svelte';
 
@@ -28,12 +27,28 @@
 
   // Inisialisasi sesi webmail sekali saat komponen dipasang dan bersihkan saat dilepas
   onMount(() => {
-    setTheme(wm.theme);
+    document.documentElement.setAttribute('data-theme', wm.theme);
     void wm.init();
     return () => {
       clearTimeout(searchTimer);
+      searchTimer = undefined;
       wm.destroy();
     };
+  });
+
+  // Terapkan perubahan tema webmail ke atribut DOM tanpa menyentuh store fp:appearance admin
+  $effect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', wm.theme);
+    }
+  });
+
+  // Batalkan debounce pencarian yang masih tertunda saat sesi berakhir atau pengguna keluar
+  $effect(() => {
+    if (wm.authStatus !== 'authenticated') {
+      clearTimeout(searchTimer);
+      searchTimer = undefined;
+    }
   });
 
   // Sinkronkan nilai input pencarian saat store di-reset (logout / ganti sesi)
@@ -49,7 +64,7 @@
 
   function handleToggleTheme() {
     wm.toggleTheme();
-    setTheme(wm.theme);
+    document.documentElement.setAttribute('data-theme', wm.theme);
   }
 
   // Ambil inisial singkat 1–2 huruf untuk avatar pengguna dan pengirim
@@ -154,7 +169,11 @@
     return wm.activeFolder;
   });
 
-  const activeUnreadCount = $derived(wm.currentFolderMeta?.unseen ?? 0);
+  const activeUnreadCount = $derived(
+    isStarredSidebarActive || wm.filterTab === 'starred'
+      ? wm.items.filter((m) => !m.seen).length
+      : (wm.currentFolderMeta?.unseen ?? 0),
+  );
   const activeMsg = $derived(wm.activeMessage);
   const visibleAttachments = $derived(activeMsg ? activeMsg.attachments.filter((a) => !a.inline) : []);
   const plainSegments = $derived(activeMsg ? splitLinks(activeMsg.text || '') : []);
@@ -249,8 +268,15 @@
 
   function clearSearch() {
     clearTimeout(searchTimer);
+    searchTimer = undefined;
     draftSearch = '';
     void wm.applySearch('', false);
+  }
+
+  function handleToggleDeepSearch() {
+    clearTimeout(searchTimer);
+    searchTimer = undefined;
+    void wm.applySearch(draftSearch, !wm.deepSearch);
   }
 
   function handleMoveSelect(ev: Event) {
@@ -291,6 +317,12 @@
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
     if (ev.key === 'Escape') {
+      if (isEditableTarget(ev.target)) {
+        if (ev.target === searchInput) {
+          searchInput?.blur();
+        }
+        return;
+      }
       if (drawerOpen) {
         drawerOpen = false;
       } else if (wm.activeUid !== null) {
@@ -376,7 +408,7 @@
               type="button"
               class="wm-filter-chip"
               class:is-active={wm.deepSearch}
-              onclick={() => void wm.applySearch(draftSearch, !wm.deepSearch)}
+              onclick={handleToggleDeepSearch}
               title={isEn ? 'Search inside message body too' : 'Cari juga di dalam isi pesan'}
             >
               {isEn ? 'Body' : 'Isi'}
@@ -1082,7 +1114,7 @@
 
             <div class="wm-reader-body">
               {#if activeMsg.html && !forcePlain}
-                <MailFrame html={activeMsg.html} {lightPaper} proxyPath="/webmail/api/img" />
+                <WebmailFrame html={activeMsg.html} {lightPaper} theme={wm.theme} proxyPath="/webmail/api/img" />
               {:else}
                 <pre class="wm-plain-body">{#each plainSegments as seg}{#if seg.kind === 'link'}<a href={seg.href} target="_blank" rel="noopener noreferrer">{seg.text}</a>{:else}{seg.text}{/if}{/each}{#if activeMsg.text_truncated}
 

@@ -429,7 +429,15 @@ export class WebmailState {
     try {
       const res = await webmailUpdateProfile(payload);
       if (this.destroyed || this.authEpoch !== epoch) return { ok: false };
+      const prevPolicy = this.mailbox?.external_images_policy;
       this.mailbox = res.mailbox;
+      // Kosongkan cache & muat ulang pesan aktif agar kebijakan gambar eksternal baru langsung berlaku
+      if (prevPolicy !== res.mailbox.external_images_policy) {
+        this.msgCache.clear();
+        if (this.activeUid !== null) {
+          void this.openMessage(this.activeUid, { markSeen: false });
+        }
+      }
       if (res.warning) toast.warning(res.warning);
       else toast.success(this.t('Profil webmail berhasil diperbarui.', 'Webmail profile updated.'));
       return { ok: true, warning: res.warning };
