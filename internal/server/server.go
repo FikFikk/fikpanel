@@ -613,6 +613,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/mail/accounts/{id}/events", auth(s.handleMailEvents))
 	s.mux.HandleFunc("GET /api/mail/img", s.handleMailImageProxy)
 
+	// Admin Mail Server Stack (/api/mailserver/*) — wajib autentikasi admin dan header CSRF untuk mutasi
+	s.registerMailServerRoutes()
+
 	// Manajemen Database & Engine Terkelola (Database Command Center)
 	s.mux.Handle("GET /api/databases/engines", s.AuthMiddleware(http.HandlerFunc(s.handleListEngines)))
 	s.mux.Handle("POST /api/databases/install", s.AuthMiddleware(http.HandlerFunc(s.handleInstallDatabase)))
