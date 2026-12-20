@@ -131,7 +131,7 @@ func runUptimeProbe(ctx context.Context, m *store.UptimeMonitor) probeOutcome {
 	if err != nil {
 		return probeOutcome{Status: "down", LatencyMs: time.Since(start).Milliseconds(), SSLDays: -1, ErrMsg: err.Error()}
 	}
-	req.Header.Set("User-Agent", "FikPanel-UptimeMonitor/0.9.5")
+	req.Header.Set("User-Agent", "FikPanel-UptimeMonitor/0.9.6")
 
 	// #nosec G704 -- klien anti-SSRF menolak IP metadata cloud/link-local dan pengalihan otomatis
 	resp, err := client.Do(req)

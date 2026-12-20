@@ -128,7 +128,7 @@ func (s *Service) allowSend(accountID int64) bool {
 
 // dialIMAP membuka koneksi IMAP terautentikasi; opts dapat membawa handler unilateral (Watcher)
 func (s *Service) dialIMAP(ctx context.Context, a Account, opts *imapclient.Options) (*pooledConn, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	raw, err := dialRaw(ctx, s.dialer, a.IMAP)
 	if err != nil {

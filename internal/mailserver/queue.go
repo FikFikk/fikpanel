@@ -63,7 +63,7 @@ func ListQueue(ctx context.Context, runner CommandRunner) ([]QueueItem, error) {
 		if strings.Contains(strings.ToLower(trimmed), "mail queue is empty") {
 			return []QueueItem{}, nil
 		}
-		if errors.Is(err, exec.ErrNotFound) && runtime.GOOS != "linux" {
+		if errors.Is(err, exec.ErrNotFound) {
 			return []QueueItem{}, nil
 		}
 		if trimmed != "" {
@@ -76,6 +76,10 @@ func ListQueue(ctx context.Context, runner CommandRunner) ([]QueueItem, error) {
 	for _, rawLine := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.EqualFold(line, "Mail queue is empty") {
+			continue
+		}
+		// Abaikan baris peringatan stderr Postfix (mis. "postqueue: warning: ... overriding earlier entry") yang bercampur di CombinedOutput.
+		if !strings.HasPrefix(line, "{") {
 			continue
 		}
 

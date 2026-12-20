@@ -1411,16 +1411,18 @@ func (s *Server) handleMailServerQueueList(w http.ResponseWriter, r *http.Reques
 		lines = parsed
 	}
 
+	var queueErrMsg string
 	items, err := s.mailSrv.ListQueue(r.Context())
 	if err != nil {
 		log.Printf("mailserver queue.list: %v", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gagal membaca antrean Postfix"})
-		return
+		queueErrMsg = "Gagal membaca antrean Postfix — pastikan layanan postfix berjalan."
+		items = []mailserver.QueueItem{}
 	}
 	if items == nil {
 		items = []mailserver.QueueItem{}
 	}
 
+	// Tetap muat log mail server meski pembacaan antrean Postfix gagal agar admin tetap bisa mendiagnosis Dovecot/Postfix.
 	logLines, err := s.mailSrv.ReadMailLogs(r.Context(), lines)
 	if err != nil {
 		log.Printf("mailserver queue.logs: %v", err)
@@ -1430,10 +1432,14 @@ func (s *Server) handleMailServerQueueList(w http.ResponseWriter, r *http.Reques
 		logLines = []string{}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"queue": items,
 		"logs":  logLines,
-	})
+	}
+	if queueErrMsg != "" {
+		resp["queue_error"] = queueErrMsg
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleMailServerQueueAction menjalankan aksi flush, delete (satu queue_id tervalidasi), atau delete_all pada antrean Postfix.
@@ -1451,7 +1457,7 @@ func (s *Server) handleMailServerQueueAction(w http.ResponseWriter, r *http.Requ
 				return
 			}
 			log.Printf("mailserver queue.flush: %v", err)
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gagal menjalankan flush antrean Postfix"})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gagal menjalankan flush antrean Postfix"})
 			return
 		}
 		s.recordMailServerAudit(r, "mailserver.queue.flush", "postfix-queue", true, "Seluruh antrean Postfix dikirim ulang")
@@ -1477,7 +1483,7 @@ func (s *Server) handleMailServerQueueAction(w http.ResponseWriter, r *http.Requ
 				return
 			}
 			log.Printf("mailserver queue.delete: %v", err)
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gagal menghapus pesan dari antrean Postfix"})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gagal menghapus pesan dari antrean Postfix"})
 			return
 		}
 		s.recordMailServerAudit(r, "mailserver.queue.delete", queueID, true, "Pesan dihapus dari antrean Postfix")
@@ -1491,7 +1497,7 @@ func (s *Server) handleMailServerQueueAction(w http.ResponseWriter, r *http.Requ
 				return
 			}
 			log.Printf("mailserver queue.delete_all: %v", err)
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gagal mengosongkan antrean Postfix"})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gagal mengosongkan antrean Postfix"})
 			return
 		}
 		s.recordMailServerAudit(r, "mailserver.queue.delete", "ALL", true, "Seluruh antrean Postfix dikosongkan")

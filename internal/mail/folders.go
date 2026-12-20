@@ -66,19 +66,19 @@ func roleOf(l *imap.ListData) FolderRole {
 	return roleByName[name]
 }
 
-// Folders mengembalikan daftar folder + jumlah total/belum dibaca (LIST-STATUS bila didukung)
-func (s *Service) Folders(ctx context.Context, a Account) ([]Folder, error) {
-	key := a.poolKey() + "|folders"
-	if f, ok := s.folders.Get(key); ok {
-		return f, nil
-	}
+// fetchFolders menjalankan IMAP LIST dengan atau tanpa ekstensi LIST-STATUS untuk dukungan fallback lintas server.
+func (s *Service) fetchFolders(ctx context.Context, a Account, useListStatus bool) ([]Folder, error) {
 	var out []Folder
 	err := s.pool.With(ctx, a, func(c *imapclient.Client) error {
 		caps := c.Caps()
-		opts := &imap.ListOptions{ReturnSpecialUse: caps.Has(imap.CapSpecialUse)}
-		withStatus := caps.Has(imap.CapListStatus) || caps.Has(imap.CapIMAP4rev2)
-		if withStatus {
-			opts.ReturnStatus = &imap.StatusOptions{NumMessages: true, NumUnseen: true}
+		var opts *imap.ListOptions
+		withStatus := false
+		if useListStatus {
+			opts = &imap.ListOptions{ReturnSpecialUse: caps.Has(imap.CapSpecialUse)}
+			withStatus = caps.Has(imap.CapListStatus) || caps.Has(imap.CapIMAP4rev2)
+			if withStatus {
+				opts.ReturnStatus = &imap.StatusOptions{NumMessages: true, NumUnseen: true}
+			}
 		}
 		list, err := c.List("", "*", opts).Collect()
 		if err != nil {
@@ -116,6 +116,22 @@ func (s *Service) Folders(ctx context.Context, a Account) ([]Folder, error) {
 		}
 		return nil
 	})
+	return out, err
+}
+
+// Folders mengembalikan daftar folder + jumlah total/belum dibaca (LIST-STATUS bila didukung, fallback ke LIST+STATUS standar)
+func (s *Service) Folders(ctx context.Context, a Account) ([]Folder, error) {
+	key := a.poolKey() + "|folders"
+	if f, ok := s.folders.Get(key); ok {
+		return f, nil
+	}
+	out, err := s.fetchFolders(ctx, a, true)
+	if err != nil && ctx.Err() == nil {
+		// Fallback ke LIST standar + STATUS per folder bila server memutuskan/menolak ekstensi LIST-STATUS.
+		if fallback, ferr := s.fetchFolders(ctx, a, false); ferr == nil {
+			out, err = fallback, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

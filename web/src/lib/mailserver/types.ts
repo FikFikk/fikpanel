@@ -382,4 +382,5 @@ export interface QueueItem {
 export interface QueueResponse {
   queue: QueueItem[];
   logs: string[];
+  queue_error?: string;
 }

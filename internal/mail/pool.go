@@ -100,39 +100,46 @@ func (p *Pool) WithAbort(ctx context.Context, a Account, timeout time.Duration, 
 	}
 	defer func() { <-sem }()
 
-	pc, err := p.take(ctx, a, key)
-	if err != nil {
-		return err
-	}
-	aborted := false
-	abort := func() {
-		aborted = true
-		_ = pc.raw.Close()
-	}
-	_ = pc.raw.SetDeadline(time.Now().Add(timeout))
-	stop := context.AfterFunc(ctx, func() { _ = pc.raw.SetDeadline(time.Now()) })
-	err = fn(pc.c, abort)
-	interrupted := !stop()
-	_ = pc.raw.SetDeadline(time.Time{})
-
-	if aborted || interrupted || !pc.alive() || (err != nil && isConnBroken(err)) {
-		pc.close()
-		if !aborted && err != nil && isConnBroken(err) {
-			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	for attempt := 0; attempt < 2; attempt++ {
+		pc, reused, err := p.take(ctx, a, key)
+		if err != nil {
+			return err
 		}
+		aborted := false
+		abort := func() {
+			aborted = true
+			_ = pc.raw.Close()
+		}
+		_ = pc.raw.SetDeadline(time.Now().Add(timeout))
+		stop := context.AfterFunc(ctx, func() { _ = pc.raw.SetDeadline(time.Now()) })
+		err = fn(pc.c, abort)
+		interrupted := !stop()
+		_ = pc.raw.SetDeadline(time.Time{})
+
+		if aborted || interrupted || !pc.alive() || (err != nil && isConnBroken(err)) {
+			pc.close()
+			// Jika koneksi idle lama terputus di sisi server (mis. setelah Dovecot reload), coba ulang 1 kali dengan koneksi baru.
+			if attempt == 0 && reused && !aborted && !interrupted && ctx.Err() == nil && err != nil && isConnBroken(err) {
+				continue
+			}
+			if !aborted && err != nil && isConnBroken(err) {
+				return fmt.Errorf("%w: %v", ErrUnavailable, err)
+			}
+			return err
+		}
+		p.put(pc)
 		return err
 	}
-	p.put(pc)
-	return err
+	return fmt.Errorf("%w: koneksi IMAP terputus", ErrUnavailable)
 }
 
 // take mengambil koneksi idle yang sehat (NOOP bila lama menganggur) atau membuka koneksi baru
-func (p *Pool) take(ctx context.Context, a Account, key string) (*pooledConn, error) {
+func (p *Pool) take(ctx context.Context, a Account, key string) (*pooledConn, bool, error) {
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
-			return nil, fmt.Errorf("%w: pool koneksi IMAP sudah ditutup", ErrUnavailable)
+			return nil, false, fmt.Errorf("%w: pool koneksi IMAP sudah ditutup", ErrUnavailable)
 		}
 		list := p.idle[key]
 		if len(list) == 0 {
@@ -140,10 +147,10 @@ func (p *Pool) take(ctx context.Context, a Account, key string) (*pooledConn, er
 			p.mu.Unlock()
 			pc, err := p.dial(ctx, a)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			pc.epoch = epoch
-			return pc, nil
+			return pc, false, nil
 		}
 		idx := len(list) - 1
 		pc := list[idx]
@@ -165,7 +172,7 @@ func (p *Pool) take(ctx context.Context, a Account, key string) (*pooledConn, er
 				continue
 			}
 		}
-		return pc, nil
+		return pc, true, nil
 	}
 }
 

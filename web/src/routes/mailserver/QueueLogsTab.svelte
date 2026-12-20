@@ -85,6 +85,7 @@
       if (destroyed || controller.signal.aborted || reqId !== fetchSeq) return;
       queue = res.queue ?? [];
       logs = res.logs ?? [];
+      error = res.queue_error ?? '';
     } catch (err) {
       if (destroyed || controller.signal.aborted || reqId !== fetchSeq) return;
       error = extractError(err, 'Gagal membaca antrean Postfix dan log mail server.');

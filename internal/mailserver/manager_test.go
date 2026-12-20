@@ -492,6 +492,20 @@ func TestQueueAndMailLogs(t *testing.T) {
 		t.Fatalf("hasil parse item antrean pertama tidak sesuai: %+v", items[0])
 	}
 
+	// Baris warning stderr Postfix yang bercampur pada CombinedOutput wajib dilewati tanpa merusak parsing JSON.
+	warnRunner := &threadSafeMockRunner{
+		fn: func(name string, args ...string) ([]byte, error) {
+			if name == "postqueue" && len(args) == 1 && args[0] == "-j" {
+				return []byte("postqueue: warning: /etc/postfix/main.cf, line 42: overriding earlier entry: myhostname=armbian\n" + jsonLines), nil
+			}
+			return nil, nil
+		},
+	}
+	warnItems, err := ListQueue(ctx, warnRunner)
+	if err != nil || len(warnItems) != 2 {
+		t.Fatalf("ListQueue dengan warning stderr Postfix gagal: len=%d err=%v", len(warnItems), err)
+	}
+
 	// Tolak injeksi shell pada queueID tanpa memanggil runner sama sekali.
 	callsBefore := len(runner.getCalls())
 	if err := DeleteQueueItem(ctx, runner, "; rm -rf /"); err == nil {

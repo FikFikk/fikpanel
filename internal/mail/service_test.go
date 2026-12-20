@@ -325,7 +325,7 @@ func TestForgetDropsIdleAndInvalidatesInFlight(t *testing.T) {
 	}
 
 	// Koneksi in-flight yang sudah di-take sebelum Forget tidak boleh kembali ke idle pool
-	inflight, err := pool.take(ctx, env.acct, key)
+	inflight, _, err := pool.take(ctx, env.acct, key)
 	if err != nil {
 		t.Fatal(err)
 	}
