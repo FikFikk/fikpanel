@@ -939,6 +939,27 @@ func (s *Store) GetMailRelayConfig(ctx context.Context) (*MailRelayConfig, error
 	return cfg, nil
 }
 
+// getEncryptedSettingStrict membaca nilai rahasia dari tabel settings secara fail-closed;
+// nilai non-kosong tanpa prefiks enc:v1: atau ciphertext rusak langsung ditolak
+func (s *Store) getEncryptedSettingStrict(ctx context.Context, key string) (string, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && raw == "") {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("gagal membaca setting rahasia %s: %w", key, err)
+	}
+	if !IsSecretEncrypted(raw) {
+		return "", fmt.Errorf("nilai setting %s tidak terenkripsi", key)
+	}
+	plain, err := s.DecryptSecret(raw)
+	if err != nil {
+		return "", fmt.Errorf("gagal mendekripsi setting rahasia %s: %w", key, err)
+	}
+	return plain, nil
+}
+
 // GetMailRelayConfigWithSecret memuat konfigurasi SMTP relay beserta password terdekripsi secara terpisah
 func (s *Store) GetMailRelayConfigWithSecret(ctx context.Context) (*MailRelayConfig, string, error) {
 	host, err := s.GetSetting(ctx, SettingMailRelayHost)
@@ -953,7 +974,7 @@ func (s *Store) GetMailRelayConfigWithSecret(ctx context.Context) (*MailRelayCon
 	if err != nil {
 		return nil, "", err
 	}
-	password, err := s.GetSetting(ctx, SettingMailRelayPassword)
+	password, err := s.getEncryptedSettingStrict(ctx, SettingMailRelayPassword)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1040,7 +1061,7 @@ func (s *Store) SaveMailRelayConfig(ctx context.Context, cfg *MailRelayConfig, p
 
 // GetOrCreateMailMasterSecret mengembalikan master secret 32-byte hex terenkripsi untuk autentikasi master user Dovecot
 func (s *Store) GetOrCreateMailMasterSecret(ctx context.Context) (string, error) {
-	existing, err := s.GetSetting(ctx, SettingMailMasterSecret)
+	existing, err := s.getEncryptedSettingStrict(ctx, SettingMailMasterSecret)
 	if err != nil {
 		return "", err
 	}
@@ -1070,5 +1091,5 @@ func (s *Store) GetOrCreateMailMasterSecret(ctx context.Context) (string, error)
 	if n, err := res.RowsAffected(); err == nil && n == 1 {
 		return generated, nil
 	}
-	return s.GetSetting(ctx, SettingMailMasterSecret)
+	return s.getEncryptedSettingStrict(ctx, SettingMailMasterSecret)
 }

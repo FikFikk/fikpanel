@@ -568,4 +568,42 @@ func TestMailServerRelayConfigAndMasterSecretEncryption(t *testing.T) {
 	if !strings.HasPrefix(rawMaster, "enc:v1:") || strings.Contains(rawMaster, s1) {
 		t.Fatalf("master secret wajib terenkripsi enc:v1:, dapat %q", rawMaster)
 	}
+
+	// Fail-closed: nilai plaintext maupun ciphertext enc:v1: rusak/dimodifikasi wajib ditolak
+	tampered := rawMaster[:len(rawMaster)-2] + "AA"
+	if tampered == rawMaster {
+		tampered = rawMaster[:len(rawMaster)-2] + "BB"
+	}
+	cases := []struct {
+		name string
+		val  string
+	}{
+		{name: "plaintext", val: "rahasia-polos"},
+		{name: "base64 tidak valid", val: "enc:v1:!!!bukan-base64-valid!!!"},
+		{name: "ciphertext dimodifikasi", val: tampered},
+	}
+	for _, tc := range cases {
+		if _, err := st.DB().ExecContext(ctx,
+			"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			SettingMailRelayPassword, tc.val,
+		); err != nil {
+			t.Fatalf("gagal menyuntikkan relay password %s: %v", tc.name, err)
+		}
+		if _, _, err := st.GetMailRelayConfigWithSecret(ctx); err == nil {
+			t.Fatalf("GetMailRelayConfigWithSecret harus fail-closed untuk %s", tc.name)
+		}
+		if _, err := st.GetMailRelayConfig(ctx); err == nil {
+			t.Fatalf("GetMailRelayConfig harus fail-closed untuk %s", tc.name)
+		}
+
+		if _, err := st.DB().ExecContext(ctx,
+			"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			SettingMailMasterSecret, tc.val,
+		); err != nil {
+			t.Fatalf("gagal menyuntikkan master secret %s: %v", tc.name, err)
+		}
+		if _, err := st.GetOrCreateMailMasterSecret(ctx); err == nil {
+			t.Fatalf("GetOrCreateMailMasterSecret harus fail-closed untuk %s", tc.name)
+		}
+	}
 }
