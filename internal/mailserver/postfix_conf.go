@@ -104,6 +104,8 @@ func RenderPostfixDropIn(hostname string, paths OSPaths, relay *store.MailRelayC
 		b.WriteString("smtp_sasl_auth_enable = yes\n")
 		fmt.Fprintf(&b, "smtp_sasl_password_maps = hash:%s\n", joinConfigPath(paths.MailConfigDir, "sasl_passwd"))
 		b.WriteString("smtp_sasl_security_options = noanonymous\n")
+		b.WriteString("smtp_sasl_tls_security_options = noanonymous\n")
+		b.WriteString("smtp_tls_CApath = /etc/ssl/certs\n")
 		// Paksa TLS bila opsi UseTLS aktif atau kredensial SASL diisi agar kredensial tidak pernah dikirim dalam plaintext.
 		if relay.UseTLS || strings.TrimSpace(relay.Username) != "" {
 			b.WriteString("smtp_tls_security_level = encrypt\n")
@@ -164,6 +166,7 @@ func RenderDovecotConfig(paths OSPaths, sniDomains []SNICertPair) string {
 	fmt.Fprintf(&b, "mail_location = maildir:%s/%%d/%%n:LAYOUT=fs\n", vmailRoot)
 	b.WriteString("mail_uid = 5000\n")
 	b.WriteString("mail_gid = 5000\n")
+	b.WriteString("lock_method = flock\n")
 	b.WriteString("auth_master_user_separator = *\n")
 	b.WriteString("mail_plugins = $mail_plugins quota\n\n")
 

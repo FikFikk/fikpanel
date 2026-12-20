@@ -498,7 +498,7 @@ func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 	chownVmailRecursive(m.cfg.Paths.VmailRoot)
 
 	// 2. Pasang paket Debian/Ubuntu secara non-interaktif dengan koordinasi aptLock opsional.
-	logLine("[2/7] Memperbarui indeks paket dan memasang postfix, dovecot-imapd, dovecot-lmtpd, rspamd...")
+	logLine("[2/7] Memperbarui indeks paket dan memasang postfix, libsasl2-modules, ca-certificates, dovecot-imapd, dovecot-lmtpd, rspamd...")
 	aptEnv := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l"}
 	installPkgs := func() error {
 		// Pulihkan status dpkg bila proses apt sebelumnya sempat terputus sebelum memulai apt-get.
@@ -517,7 +517,7 @@ func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 			"--no-install-recommends",
 			"-o", "Dpkg::Options::=--force-confdef",
 			"-o", "Dpkg::Options::=--force-confold",
-			"postfix", "dovecot-imapd", "dovecot-lmtpd", "rspamd",
+			"postfix", "libsasl2-modules", "ca-certificates", "dovecot-imapd", "dovecot-lmtpd", "rspamd",
 		); err != nil {
 			return fmt.Errorf("apt-get install paket mail gagal: %w", err)
 		}
@@ -750,6 +750,28 @@ func EnsureDefaultMailTLS(paths OSPaths) error {
 	return nil
 }
 
+// disableDovecotSystemPAM mengomentari "!include auth-system.conf.ext" di 10-auth.conf bila ada agar akun virtual
+// tidak terkena jeda gagal PAM 3–4 detik dan noise log pam_unix pada setiap login IMAP.
+func disableDovecotSystemPAM(dovecotConfDir string) {
+	authConfPath := filepath.Join(dovecotConfDir, "10-auth.conf")
+	raw, err := os.ReadFile(authConfPath)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(string(raw), "\n")
+	changed := false
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "!include auth-system.conf.ext" {
+			lines[i] = "#!include auth-system.conf.ext # dinonaktifkan oleh FikPanel (memakai virtual passwd-file)"
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	_ = WriteFileAtomic(authConfPath, []byte(strings.Join(lines, "\n")), 0644)
+}
+
 // writeStackConfigs menulis seluruh berkas konfigurasi Postfix, Dovecot, Rspamd, dan Fail2ban secara atomik.
 func (m *Manager) writeStackConfigs(ctx context.Context) error {
 	if err := EnsureDefaultMailTLS(m.cfg.Paths); err != nil {
@@ -789,6 +811,7 @@ func (m *Manager) writeStackConfigs(ctx context.Context) error {
 	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.DovecotConfDir, "99-fikpanel.conf"), []byte(dovecotConf), 0644); err != nil {
 		return fmt.Errorf("gagal menulis konfigurasi Dovecot: %w", err)
 	}
+	disableDovecotSystemPAM(m.cfg.Paths.DovecotConfDir)
 
 	if err := os.MkdirAll(m.cfg.Paths.RspamdDKIMDir, 0750); err != nil {
 		return fmt.Errorf("gagal membuat direktori kunci DKIM Rspamd: %w", err)

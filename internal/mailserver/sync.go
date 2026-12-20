@@ -509,6 +509,7 @@ func SyncMailMaps(
 		if err := WriteFileAtomic(saslPasswdPath, []byte(saslLine), 0600); err != nil {
 			return fmt.Errorf("gagal menulis berkas sasl_passwd Postfix: %w", err)
 		}
+		chownToUserAndGroup(saslPasswdPath, "postfix", "postfix")
 		hashMaps = append(hashMaps, saslPasswdPath)
 	} else {
 		_ = os.Remove(saslPasswdPath)
@@ -535,6 +536,8 @@ func SyncMailMaps(
 			if err := chmodIfExists(saslPasswdPath+".db", 0600); err != nil {
 				return fmt.Errorf("%w: %w", ErrMapSyncFailed, err)
 			}
+			// Proses postfix/smtp berjalan sebagai user postfix sehingga pemilik sasl_passwd.db 0600 harus postfix:postfix.
+			chownToUserAndGroup(saslPasswdPath+".db", "postfix", "postfix")
 		}
 	}
 

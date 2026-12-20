@@ -550,7 +550,7 @@ func TestQueueAndMailLogs(t *testing.T) {
 	_, _ = readMailLogsWithPath(ctx, runner, 999, "")
 	allCalls := runner.getCalls()
 	lastCall := allCalls[len(allCalls)-1]
-	wantJournal := recordedCmd{name: "journalctl", args: []string{"-u", "postfix", "-u", "dovecot", "-u", "rspamd", "-n", "500", "--no-pager"}}
+	wantJournal := recordedCmd{name: "journalctl", args: []string{"-u", "postfix", "-u", "postfix@-", "-u", "dovecot", "-u", "rspamd", "-n", "500", "--no-pager"}}
 	if !reflect.DeepEqual(lastCall, wantJournal) {
 		t.Fatalf("argumen journalctl clamp 500 tidak sesuai: got=%+v want=%+v", lastCall, wantJournal)
 	}
@@ -1222,5 +1222,20 @@ func TestConfigureDovecotAppArmorAndParentDirPerms(t *testing.T) {
 
 	if len(runner.getCalls()) != 4 {
 		t.Fatalf("apparmor_parser -r seharusnya dipanggil untuk 4 profil Dovecot, didapat: %+v", runner.getCalls())
+	}
+
+	// Uji disableDovecotSystemPAM menonaktifkan !include auth-system.conf.ext secara idempoten.
+	dovecotDir := filepath.Join(base, "dovecot-confd")
+	if err := os.MkdirAll(dovecotDir, 0755); err != nil {
+		t.Fatalf("gagal membuat direktori dovecot uji: %v", err)
+	}
+	authConf := filepath.Join(dovecotDir, "10-auth.conf")
+	if err := os.WriteFile(authConf, []byte("# auth\n!include auth-system.conf.ext\n"), 0644); err != nil {
+		t.Fatalf("gagal menulis 10-auth.conf uji: %v", err)
+	}
+	disableDovecotSystemPAM(dovecotDir)
+	gotAuth := mustReadString(t, authConf)
+	if !strings.Contains(gotAuth, "#!include auth-system.conf.ext") {
+		t.Fatalf("disableDovecotSystemPAM harus mengomentari !include auth-system.conf.ext:\n%s", gotAuth)
 	}
 }

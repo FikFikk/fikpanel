@@ -529,6 +529,8 @@ func TestConfigGenerators(t *testing.T) {
 		"smtp_sasl_auth_enable = yes",
 		"smtp_sasl_password_maps = hash:/etc/fikpanel/mail/sasl_passwd",
 		"smtp_sasl_security_options = noanonymous",
+		"smtp_sasl_tls_security_options = noanonymous",
+		"smtp_tls_CApath = /etc/ssl/certs",
 		"smtp_tls_security_level = encrypt",
 	} {
 		if !strings.Contains(dropInRelay, want) {
@@ -589,6 +591,7 @@ func TestConfigGenerators(t *testing.T) {
 		"mail_location = maildir:/var/vmail/%d/%n:LAYOUT=fs",
 		"mail_uid = 5000",
 		"mail_gid = 5000",
+		"lock_method = flock",
 		"auth_master_user_separator = *",
 		"args = /etc/fikpanel/mail/master-users",
 		"master = yes",

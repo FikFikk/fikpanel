@@ -672,6 +672,17 @@
           </div>
         {/if}
 
+        {#if activeStatus?.relay_configured && (!activeStatus.relay_username || !activeStatus.relay_has_password)}
+          <div class="alert alert--warning" role="status">
+            <i class="ri-key-2-line" aria-hidden="true"></i>
+            <span>
+              SMTP Relay aktif tanpa Username atau Password/SMTP Key. Penyedia relay publik (Brevo,
+              Mailgun, SES, SMTP2GO, Resend) wajib diisi kredensial autentikasi SMTP agar email keluar
+              tidak ditolak.
+            </span>
+          </div>
+        {/if}
+
         <div class="ms-relay-grid">
           <div class="field">
             <label class="field__label" for="ms-relay-host">Host SMTP Relay</label>

@@ -254,7 +254,8 @@ func readMailLogsWithPath(ctx context.Context, runner CommandRunner, lines int, 
 	clamped := clampMailLogLines(lines)
 	r, ok := resolveQueueRunner(runner)
 	if ok {
-		out, err := r.Run(ctx, "journalctl", "-u", "postfix", "-u", "dovecot", "-u", "rspamd", "-n", strconv.Itoa(clamped), "--no-pager")
+		// Sertakan postfix@- (unit instance nyata di Debian/Ubuntu) di samping postfix agar log smtp/qmgr/submission ikut terbaca.
+		out, err := r.Run(ctx, "journalctl", "-u", "postfix", "-u", "postfix@-", "-u", "dovecot", "-u", "rspamd", "-n", strconv.Itoa(clamped), "--no-pager")
 		if err == nil {
 			parsed := splitNonEmptyLines(string(out))
 			if len(parsed) > 0 {

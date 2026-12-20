@@ -30,6 +30,27 @@ func chownToAnyGroup(path string, groups ...string) {
 	}
 }
 
+// chownToUserAndGroup mengatur kepemilikan user dan grup berkas secara best-effort (mis. postfix:postfix untuk sasl_passwd.db).
+func chownToUserAndGroup(path, userName, groupName string) {
+	if path == "" || userName == "" || groupName == "" {
+		return
+	}
+	usr, err := user.Lookup(userName)
+	if err != nil {
+		return
+	}
+	grp, err := user.LookupGroup(groupName)
+	if err != nil {
+		return
+	}
+	uid, uerr := strconv.Atoi(usr.Uid)
+	gid, gerr := strconv.Atoi(grp.Gid)
+	if uerr != nil || gerr != nil {
+		return
+	}
+	_ = os.Chown(path, uid, gid)
+}
+
 // chownVmailPath mengatur kepemilikan UID/GID 5000:5000 (vmail) pada satu path tanpa menimpa izin mode berkas.
 func chownVmailPath(path string) {
 	if path == "" {
