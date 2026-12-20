@@ -265,7 +265,7 @@ func (s *Server) handleWebmailLogin(w http.ResponseWriter, r *http.Request) {
 			if email != "" {
 				s.webmailLimiter.RecordFailure(emailKey)
 			}
-			_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.login_fail", email, false, "Login webmail gagal (IP: "+ip+")", nil)
+			_ = s.store.RecordAudit(r.Context(), "user", "webmail.login_fail", email, false, "Login webmail gagal (IP: "+ip+")", nil)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 			return
 		}
@@ -284,7 +284,7 @@ func (s *Server) handleWebmailLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.login", mb.Email, true, "Login webmail berhasil (IP: "+ip+")", nil)
+	_ = s.store.RecordAudit(r.Context(), "user", "webmail.login", mb.Email, true, "Login webmail berhasil (IP: "+ip+")", nil)
 	used := s.mailSrv.MeasureMailboxUsage(dom.Domain, mb.LocalPart)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -296,6 +296,7 @@ func (s *Server) handleWebmailLogin(w http.ResponseWriter, r *http.Request) {
 // handleWebmailSSO menukar token SSO sekali pakai dari panel admin menjadi sesi webmail master-user loopback
 func (s *Server) handleWebmailSSO(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	wantsJSON := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json")
 	failSSO := func(msg string) {
 		if wantsJSON {
@@ -318,7 +319,7 @@ func (s *Server) handleWebmailSSO(w http.ResponseWriter, r *http.Request) {
 
 	mb, _, masterSecret, err := s.mailSrv.ConsumeMailboxSSOToken(r.Context(), token)
 	if err != nil {
-		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.sso_fail", "", false, "Penukaran token SSO gagal (IP: "+trustedClientIP(r)+")", nil)
+		_ = s.store.RecordAudit(r.Context(), "user", "webmail.sso_fail", "", false, "Penukaran token SSO gagal (IP: "+trustedClientIP(r)+")", nil)
 		failSSO("token SSO webmail tidak valid atau telah kedaluwarsa")
 		return
 	}
@@ -330,7 +331,7 @@ func (s *Server) handleWebmailSSO(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.sso_login", mb.Email, true, "Login SSO webmail berhasil", nil)
+	_ = s.store.RecordAudit(r.Context(), "user", "webmail.sso_login", mb.Email, true, "Login SSO webmail berhasil", nil)
 	http.Redirect(w, r, "/webmail/", http.StatusFound)
 }
 
@@ -445,7 +446,7 @@ func (s *Server) handleWebmailUpdateProfile(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		isSSO = false
-		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.password_change", updated.Email, true, "Password mailbox diubah dari portal webmail (IP: "+ip+")", nil)
+		_ = s.store.RecordAudit(r.Context(), "user", "webmail.password_change", updated.Email, true, "Password mailbox diubah dari portal webmail (IP: "+ip+")", nil)
 	}
 
 	used := s.mailSrv.MeasureMailboxUsage(p.Domain.Domain, updated.LocalPart)
@@ -613,13 +614,13 @@ func (s *Server) handleWebmailSend(w http.ResponseWriter, r *http.Request) {
 	req.SaveSent = true
 	res, err := s.mail.Send(r.Context(), s.webmailAccount(p), req)
 	if err != nil {
-		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.send", p.Mailbox.Email, false, "Pengiriman email webmail gagal", nil)
+		_ = s.store.RecordAudit(r.Context(), "user", "webmail.send", p.Mailbox.Email, false, "Pengiriman email webmail gagal", nil)
 		writeMailError(w, err)
 		return
 	}
 	n := len(req.Out.To) + len(req.Out.Cc) + len(req.Out.Bcc)
 	auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-	_ = s.store.RecordAudit(auditCtx, "webmail", "webmail.send", p.Mailbox.Email, true,
+	_ = s.store.RecordAudit(auditCtx, "user", "webmail.send", p.Mailbox.Email, true,
 		fmt.Sprintf("Email terkirim ke %d penerima (Message-ID %s)", n, res.MessageID), nil)
 	cancelAudit()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message_id": res.MessageID, "warnings": res.Warnings})

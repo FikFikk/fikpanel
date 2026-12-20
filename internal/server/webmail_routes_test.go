@@ -114,6 +114,21 @@ func TestWebmailPortalLoginMeAndIsolation(t *testing.T) {
 	if ck == nil || ck.Value == "" {
 		t.Fatal("cookie fik_webmail_session harus dikirim saat login")
 	}
+	// Pastikan audit webmail.login benar-benar tersimpan di audit_log dengan actor sah ('user').
+	loginLogs, err := srv.store.ListAuditLogs(context.Background(), 20)
+	if err != nil {
+		t.Fatalf("gagal membaca audit_log pasca login webmail: %v", err)
+	}
+	foundLoginAudit := false
+	for _, row := range loginLogs {
+		if row.Action == "webmail.login" && row.Actor == "user" && row.Target == mb.Email && row.OK == 1 {
+			foundLoginAudit = true
+			break
+		}
+	}
+	if !foundLoginAudit {
+		t.Fatalf("baris audit webmail.login tidak ditemukan di audit_log: %+v", loginLogs)
+	}
 	if ck.Path != "/webmail" || !ck.HttpOnly || ck.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("atribut cookie webmail tidak sesuai: path=%q httpOnly=%v sameSite=%v", ck.Path, ck.HttpOnly, ck.SameSite)
 	}
@@ -252,6 +267,24 @@ func TestWebmailPortalSSOFlowAndReplay(t *testing.T) {
 	srv.server.Handler.ServeHTTP(rec, webmailReq(http.MethodGet, "/webmail/api/sso?token="+rawTok, "", nil, false))
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/webmail/" {
 		t.Fatalf("SSO valid harus 302 /webmail/, dapat %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("SSO wajib menyetel Referrer-Policy: no-referrer, dapat %q", got)
+	}
+	// Pastikan audit webmail.sso_login benar-benar tersimpan di audit_log dengan actor sah ('user').
+	ssoLogs, err := srv.store.ListAuditLogs(ctx, 20)
+	if err != nil {
+		t.Fatalf("gagal membaca audit_log pasca SSO webmail: %v", err)
+	}
+	foundSSOAudit := false
+	for _, row := range ssoLogs {
+		if row.Action == "webmail.sso_login" && row.Actor == "user" && row.Target == mb.Email && row.OK == 1 {
+			foundSSOAudit = true
+			break
+		}
+	}
+	if !foundSSOAudit {
+		t.Fatalf("baris audit webmail.sso_login tidak ditemukan di audit_log: %+v", ssoLogs)
 	}
 	ck := findCookie(rec, webmailCookieName)
 	if ck == nil || ck.Value == "" || ck.Path != "/webmail" || !ck.HttpOnly {

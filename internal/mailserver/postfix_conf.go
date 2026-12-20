@@ -95,7 +95,12 @@ func RenderPostfixDropIn(hostname string, paths OSPaths, relay *store.MailRelayC
 		b.WriteString("smtp_sasl_auth_enable = yes\n")
 		fmt.Fprintf(&b, "smtp_sasl_password_maps = hash:%s\n", joinConfigPath(paths.MailConfigDir, "sasl_passwd"))
 		b.WriteString("smtp_sasl_security_options = noanonymous\n")
-		b.WriteString("smtp_tls_security_level = encrypt\n")
+		// Paksa TLS bila opsi UseTLS aktif atau kredensial SASL diisi agar kredensial tidak pernah dikirim dalam plaintext.
+		if relay.UseTLS || strings.TrimSpace(relay.Username) != "" {
+			b.WriteString("smtp_tls_security_level = encrypt\n")
+		} else {
+			b.WriteString("smtp_tls_security_level = may\n")
+		}
 	} else {
 		b.WriteString("smtp_tls_security_level = may\n")
 	}

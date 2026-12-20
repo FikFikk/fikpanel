@@ -883,6 +883,37 @@ func (s *Server) registerRoutes() {
 	})
 }
 
+// startWebmailSessionPurger menjalankan pembersihan berkala sesi webmail dan token SSO kedaluwarsa saat startup dan setiap 15 menit.
+func (s *Server) startWebmailSessionPurger(ctx context.Context) {
+	if ctx == nil || s.store == nil {
+		return
+	}
+	go func() {
+		purge := func() {
+			if ctx.Err() != nil {
+				return
+			}
+			if _, err := s.store.PurgeExpiredWebmailSessions(ctx); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				log.Printf("webmail session purger: gagal membersihkan sesi kedaluwarsa: %v", err)
+			}
+		}
+
+		// Bersihkan sisa sesi kedaluwarsa segera setelah panel berjalan
+		purge()
+
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				purge()
+			}
+		}
+	}()
+}
+
 // Start menjalankan listener HTTP (atau HTTPS + redirect bila EnableTLS dipanggil)
 func (s *Server) Start() error {
 	ln, err := net.Listen("tcp", s.server.Addr)
@@ -893,6 +924,7 @@ func (s *Server) Start() error {
 	go s.sites.RunRenewLoop(s.bgCtx, func(ok bool, target, msg string) {
 		_ = s.store.RecordAudit(s.bgCtx, "system", "ssl.renew", target, ok, msg, nil)
 	})
+	s.startWebmailSessionPurger(s.bgCtx)
 	if s.certs == nil {
 		return s.server.Serve(ln)
 	}

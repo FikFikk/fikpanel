@@ -683,6 +683,7 @@ func (m *Manager) DetectStackStatus(ctx context.Context, checkPort25 bool) Stack
 		Services:             services,
 		ServerIP:             m.resolveServerIP(ctx),
 		Hostname:             strings.ToLower(strings.TrimSpace(hostname)),
+		RelayUseTLS:          true,
 		AvailableSiteDomains: []string{},
 	}
 
@@ -702,6 +703,9 @@ func (m *Manager) DetectStackStatus(ctx context.Context, checkPort25 bool) Stack
 			status.RelayPort = relay.Port
 			status.RelayUsername = relay.Username
 			status.RelayHasPassword = relay.HasPassword
+			if relay.Host != "" {
+				status.RelayUseTLS = relay.UseTLS
+			}
 		}
 
 		configured := make(map[string]struct{})

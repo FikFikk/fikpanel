@@ -304,6 +304,18 @@ func TestManagerFullLifecycle(t *testing.T) {
 	if profMB.DisplayName != "Alice Self" || profMB.ExternalImagesPolicy != "block" {
 		t.Fatalf("profil mailbox tidak diperbarui sesuai harapan: %+v", profMB)
 	}
+	// Verifikasi kanonikalisasi enum external_images_policy ('never' -> 'block', 'always' -> 'allow', invalid -> ErrValidation).
+	neverMB, err := mgr.UpdateOwnMailboxProfile(ctx, mb.ID, "Alice Self", "<p>Salam</p>", "never", "", "")
+	if err != nil || neverMB.ExternalImagesPolicy != "block" {
+		t.Fatalf("nilai 'never' seharusnya dikanonikalisasi menjadi 'block', didapat: %+v err=%v", neverMB, err)
+	}
+	alwaysMB, err := mgr.UpdateOwnMailboxProfile(ctx, mb.ID, "Alice Self", "<p>Salam</p>", "always", "", "")
+	if err != nil || alwaysMB.ExternalImagesPolicy != "allow" {
+		t.Fatalf("nilai 'always' seharusnya dikanonikalisasi menjadi 'allow', didapat: %+v err=%v", alwaysMB, err)
+	}
+	if _, err := mgr.UpdateOwnMailboxProfile(ctx, mb.ID, "Alice Self", "<p>Salam</p>", "invalid", "", ""); !errors.Is(err, ErrValidation) {
+		t.Fatalf("nilai 'invalid' seharusnya ditolak dengan ErrValidation, didapat: %v", err)
+	}
 	if _, _, err := mgr.AuthenticateMailbox(ctx, "alice@example.com", "FinalPass!888"); err != nil {
 		t.Fatalf("login dengan password baru gagal: %v", err)
 	}
@@ -727,8 +739,21 @@ func TestStartInstallSSEAndDetectStatus(t *testing.T) {
 	if !status.Installed || !status.Ready || status.Port25Open == nil || !*status.Port25Open {
 		t.Fatalf("status stack tidak sesuai: %+v", status)
 	}
-	if !status.RelayConfigured || status.RelayHost != "smtp.relay.example" || !status.RelayHasPassword {
+	if !status.RelayConfigured || status.RelayHost != "smtp.relay.example" || !status.RelayHasPassword || !status.RelayUseTLS {
 		t.Fatalf("status relay tidak sesuai: %+v", status)
+	}
+	// Pastikan RelayUseTLS mencerminkan nilai tersimpan saat relay aktif dan kembali default true saat relay dihapus.
+	if err := mgr.SaveRelayConfig(ctx, &store.MailRelayConfig{Host: "smtp.relay.example", Port: 25, UseTLS: false}, ""); err != nil {
+		t.Fatalf("SaveRelayConfig UseTLS=false gagal: %v", err)
+	}
+	if stNoTLS := mgr.DetectStackStatus(ctx, false); !stNoTLS.RelayConfigured || stNoTLS.RelayUseTLS {
+		t.Fatalf("RelayUseTLS seharusnya false saat relay dikonfigurasi tanpa TLS: %+v", stNoTLS)
+	}
+	if err := mgr.SaveRelayConfig(ctx, &store.MailRelayConfig{Host: "", Port: 587, UseTLS: false}, ""); err != nil {
+		t.Fatalf("SaveRelayConfig hapus relay gagal: %v", err)
+	}
+	if stCleared := mgr.DetectStackStatus(ctx, false); stCleared.RelayConfigured || !stCleared.RelayUseTLS {
+		t.Fatalf("RelayUseTLS seharusnya default true saat relay kosong: %+v", stCleared)
 	}
 	if !reflect.DeepEqual(status.AvailableSiteDomains, []string{"site-free.example"}) {
 		t.Fatalf("AvailableSiteDomains tidak sesuai: %+v", status.AvailableSiteDomains)

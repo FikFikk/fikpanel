@@ -89,6 +89,7 @@
     relayUsername = activeStatus.relay_username ?? '';
     relayPassword = '';
     relayClearPassword = false;
+    relayUseTLS = activeStatus.relay_use_tls ?? true;
   });
 
   onDestroy(() => {

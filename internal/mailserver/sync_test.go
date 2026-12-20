@@ -499,7 +499,7 @@ func TestConfigGenerators(t *testing.T) {
 		t.Fatal("relayhost tidak boleh muncul bila relay nil")
 	}
 
-	relay := &store.MailRelayConfig{Host: "smtp.sendgrid.net", Port: 587}
+	relay := &store.MailRelayConfig{Host: "smtp.sendgrid.net", Port: 587, UseTLS: true}
 	dropInRelay, err := RenderPostfixDropIn("mail.example.com", paths, relay)
 	if err != nil {
 		t.Fatalf("RenderPostfixDropIn dengan relay gagal: %v", err)
@@ -514,6 +514,26 @@ func TestConfigGenerators(t *testing.T) {
 		if !strings.Contains(dropInRelay, want) {
 			t.Fatalf("konfigurasi relay Postfix kehilangan baris %q:\n%s", want, dropInRelay)
 		}
+	}
+
+	// Kredensial SASL tetap memaksa enkripsi TLS walaupun UseTLS=false.
+	relaySASLNoTLS := &store.MailRelayConfig{Host: "smtp.sendgrid.net", Port: 587, Username: "apikey", UseTLS: false}
+	dropInSASLNoTLS, err := RenderPostfixDropIn("mail.example.com", paths, relaySASLNoTLS)
+	if err != nil {
+		t.Fatalf("RenderPostfixDropIn relay SASL tanpa UseTLS gagal: %v", err)
+	}
+	if !strings.Contains(dropInSASLNoTLS, "smtp_tls_security_level = encrypt") {
+		t.Fatalf("relay dengan username SASL wajib memaksa smtp_tls_security_level = encrypt:\n%s", dropInSASLNoTLS)
+	}
+
+	// Relay tanpa UseTLS dan tanpa username SASL memakai smtp_tls_security_level = may.
+	relayPlain := &store.MailRelayConfig{Host: "smtp.internal.local", Port: 25, UseTLS: false}
+	dropInPlain, err := RenderPostfixDropIn("mail.example.com", paths, relayPlain)
+	if err != nil {
+		t.Fatalf("RenderPostfixDropIn relay tanpa TLS/SASL gagal: %v", err)
+	}
+	if !strings.Contains(dropInPlain, "smtp_tls_security_level = may") || strings.Contains(dropInPlain, "smtp_tls_security_level = encrypt") {
+		t.Fatalf("relay tanpa UseTLS dan tanpa username harus memakai smtp_tls_security_level = may:\n%s", dropInPlain)
 	}
 
 	if _, err := RenderPostfixDropIn("mail.example.com\nmynetworks = 0.0.0.0/0", paths, nil); err == nil {

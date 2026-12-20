@@ -130,5 +130,6 @@ type StackStatus struct {
 	RelayPort            int                  `json:"relay_port,omitempty"`
 	RelayUsername        string               `json:"relay_username,omitempty"`
 	RelayHasPassword     bool                 `json:"relay_has_password"`
+	RelayUseTLS          bool                 `json:"relay_use_tls"`
 	AvailableSiteDomains []string             `json:"available_site_domains"`
 }

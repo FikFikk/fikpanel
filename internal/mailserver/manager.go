@@ -1547,9 +1547,14 @@ func (m *Manager) UpdateOwnMailboxProfile(ctx context.Context, mailboxID int64, 
 		}
 	}
 	switch policy {
-	case "ask", "block", "allow":
+	case "ask":
+		policy = "ask"
+	case "block", "never":
+		policy = "block"
+	case "allow", "always":
+		policy = "allow"
 	default:
-		return nil, fmt.Errorf("%w: kebijakan gambar eksternal harus 'ask', 'block', atau 'allow'", ErrValidation)
+		return nil, fmt.Errorf("%w: kebijakan gambar eksternal harus 'ask', 'block'/'never', atau 'allow'/'always'", ErrValidation)
 	}
 
 	var newHash string

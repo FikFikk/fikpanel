@@ -29,6 +29,7 @@ export interface StackStatus {
   relay_port?: number;
   relay_username?: string;
   relay_has_password: boolean;
+  relay_use_tls?: boolean;
   available_site_domains: string[];
 }
 
