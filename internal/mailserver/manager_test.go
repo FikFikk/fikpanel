@@ -1,0 +1,752 @@
+package mailserver
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"fikpanel/internal/cloudflare"
+	"fikpanel/internal/mail"
+	"fikpanel/internal/store"
+)
+
+type threadSafeMockRunner struct {
+	mu    sync.Mutex
+	calls []recordedCmd
+	fn    func(name string, args ...string) ([]byte, error)
+}
+
+func (m *threadSafeMockRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, recordedCmd{name: name, args: append([]string(nil), args...)})
+	fn := m.fn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(name, args...)
+	}
+	return nil, nil
+}
+
+func (m *threadSafeMockRunner) RunStream(_ context.Context, env []string, onLine func(string), name string, args ...string) error {
+	m.mu.Lock()
+	m.calls = append(m.calls, recordedCmd{name: name, args: append([]string(nil), args...)})
+	fn := m.fn
+	m.mu.Unlock()
+	if name == "apt-get" {
+		hasNonInteractive := false
+		for _, e := range env {
+			if e == "DEBIAN_FRONTEND=noninteractive" {
+				hasNonInteractive = true
+			}
+		}
+		if !hasNonInteractive {
+			return errors.New("variabel DEBIAN_FRONTEND=noninteractive tidak ditemukan")
+		}
+	}
+	if onLine != nil {
+		onLine("run: " + name + " " + strings.Join(args, " "))
+	}
+	if fn != nil {
+		out, err := fn(name, args...)
+		emitOutputLines(out, onLine)
+		return err
+	}
+	return nil
+}
+
+func (m *threadSafeMockRunner) getCalls() []recordedCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]recordedCmd, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+type fakeCFClient struct {
+	zones   []cloudflare.Zone
+	records map[string][]cloudflare.DNSRecord
+	saved   []cloudflare.DNSRecordInput
+	nextID  int
+}
+
+func (f *fakeCFClient) ListZones(_ context.Context, _ string) ([]cloudflare.Zone, error) {
+	return append([]cloudflare.Zone(nil), f.zones...), nil
+}
+
+func (f *fakeCFClient) ListDNSRecords(_ context.Context, zoneID, _ string) ([]cloudflare.DNSRecord, error) {
+	return append([]cloudflare.DNSRecord(nil), f.records[zoneID]...), nil
+}
+
+func (f *fakeCFClient) SaveDNSRecord(_ context.Context, zoneID string, input cloudflare.DNSRecordInput) (*cloudflare.DNSRecord, error) {
+	f.saved = append(f.saved, input)
+	list := f.records[zoneID]
+	if input.ID != "" {
+		for i := range list {
+			if list[i].ID == input.ID {
+				list[i].Type = input.Type
+				list[i].Name = input.Name
+				list[i].Content = input.Content
+				list[i].Proxied = input.Proxied
+				list[i].Priority = input.Priority
+				list[i].TTL = input.TTL
+				f.records[zoneID] = list
+				rec := list[i]
+				return &rec, nil
+			}
+		}
+	}
+	f.nextID++
+	rec := cloudflare.DNSRecord{
+		ID:       "cf-rec-" + string(rune('a'+f.nextID)),
+		Type:     input.Type,
+		Name:     input.Name,
+		Content:  input.Content,
+		Proxied:  input.Proxied,
+		Priority: input.Priority,
+		TTL:      input.TTL,
+	}
+	f.records[zoneID] = append(list, rec)
+	return &rec, nil
+}
+
+func openTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "fikpanel.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("gagal membuka store pengujian: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	return st
+}
+
+func writeSelfSignedCert(t *testing.T, letsEncryptDir, host string, notAfter time.Time) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gagal membuat kunci sertifikat uji: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+		DNSNames:     []string{host},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("gagal membuat sertifikat X509 uji: %v", err)
+	}
+	dir := filepath.Join(letsEncryptDir, host)
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatalf("gagal membuat direktori sertifikat uji: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(filepath.Join(dir, "fullchain.pem"), certPEM, 0644); err != nil {
+		t.Fatalf("gagal menulis fullchain.pem uji: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("gagal mengenkode kunci EC uji: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(filepath.Join(dir, "privkey.pem"), keyPEM, 0600); err != nil {
+		t.Fatalf("gagal menulis privkey.pem uji: %v", err)
+	}
+}
+
+func TestManagerFullLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+	runner := &threadSafeMockRunner{}
+	fixedNow := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	mgr := NewManager(Config{
+		Store:     st,
+		Paths:     paths,
+		Runner:    runner,
+		PanelPort: 1405,
+		ServerIP:  "203.0.113.10",
+		Now:       func() time.Time { return fixedNow },
+	})
+
+	// 1. Buat domain baru dan pastikan kunci DKIM + 6 record DNS + vhost dibuat.
+	dom, recs, err := mgr.CreateDomain(ctx, "Example.COM", "", "", true)
+	if err != nil {
+		t.Fatalf("CreateDomain gagal: %v", err)
+	}
+	if dom.Domain != "example.com" || dom.MailHostname != "mail.example.com" || dom.WebmailHostname != "webmail.example.com" {
+		t.Fatalf("normalisasi domain tidak sesuai: %+v", dom)
+	}
+	if dom.DKIMSelector != "fp202612" {
+		t.Fatalf("selector DKIM seharusnya fp202612, didapat: %s", dom.DKIMSelector)
+	}
+	if dom.DMARCRUA != "mailto:dmarc@example.com" {
+		t.Fatalf("default dmarc_rua tidak sesuai: %s", dom.DMARCRUA)
+	}
+	if len(recs) != 6 {
+		t.Fatalf("jumlah record DNS seharusnya 6, didapat: %d", len(recs))
+	}
+
+	fi, err := os.Stat(filepath.FromSlash(dom.DKIMKeyPath))
+	if err != nil {
+		t.Fatalf("berkas kunci DKIM tidak ditemukan: %v", err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0640 {
+		t.Fatalf("izin kunci DKIM harus 0640, didapat: %04o", fi.Mode().Perm())
+	}
+
+	// 2. Buat mailbox dan verifikasi struktur Maildir + perhitungan pemakaian disk.
+	mb, err := mgr.CreateMailbox(ctx, dom.ID, "Alice", "StrongPass!123", "Alice Admin", 1024)
+	if err != nil {
+		t.Fatalf("CreateMailbox gagal: %v", err)
+	}
+	if mb.Email != "alice@example.com" {
+		t.Fatalf("alamat email tidak dinormalisasi: %s", mb.Email)
+	}
+	msgDir := filepath.Join(paths.VmailRoot, "example.com", "alice", "new")
+	msgPayload := []byte("Subject: Halo\r\n\r\nIsi pesan pengujian.")
+	if err := os.WriteFile(filepath.Join(msgDir, "1.msg"), msgPayload, 0640); err != nil {
+		t.Fatalf("gagal menulis berkas Maildir uji: %v", err)
+	}
+
+	alias, err := mgr.CreateAlias(ctx, dom.ID, "info@example.com", "alice@example.com")
+	if err != nil {
+		t.Fatalf("CreateAlias gagal: %v", err)
+	}
+
+	mbs, aliases, err := mgr.ListMailboxes(ctx, dom.ID)
+	if err != nil {
+		t.Fatalf("ListMailboxes gagal: %v", err)
+	}
+	if len(mbs) != 1 || mbs[0].UsedBytes != int64(len(msgPayload)) {
+		t.Fatalf("used_bytes tidak cocok: %+v want=%d", mbs, len(msgPayload))
+	}
+	if len(aliases) != 1 || aliases[0].ID != alias.ID {
+		t.Fatalf("daftar alias tidak cocok: %+v", aliases)
+	}
+
+	// Verifikasi isolasi ID akun negatif untuk internal/mail.Service.
+	acct := mgr.BuildLocalMailAccount(mb, mb.Email+"*"+MasterUserName, "dummy-secret")
+	if acct.ID != -mb.ID || acct.IMAP.Port != 993 || acct.IMAP.Security != mail.SecurityTLS || acct.SMTP.Port != 587 || acct.SMTP.Security != mail.SecurityStartTLS {
+		t.Fatalf("konfigurasi BuildLocalMailAccount tidak sesuai: %+v", acct)
+	}
+
+	// 3. Autentikasi mailbox: valid, password salah, mailbox nonaktif, domain nonaktif.
+	if _, _, err := mgr.AuthenticateMailbox(ctx, "ALICE@example.com", "StrongPass!123"); err != nil {
+		t.Fatalf("AuthenticateMailbox valid gagal: %v", err)
+	}
+	if _, _, err := mgr.AuthenticateMailbox(ctx, "alice@example.com", "WrongPass!123"); err == nil {
+		t.Fatal("AuthenticateMailbox seharusnya menolak password salah")
+	}
+
+	// 4. Token SSO: valid + replay ditolak.
+	rawSSO, webHost, webEnabled, err := mgr.CreateMailboxSSOToken(ctx, mb.ID, 1)
+	if err != nil {
+		t.Fatalf("CreateMailboxSSOToken gagal: %v", err)
+	}
+	if webHost != "webmail.example.com" || !webEnabled || rawSSO == "" {
+		t.Fatalf("output CreateMailboxSSOToken tidak sesuai: token=%q host=%q enabled=%v", rawSSO, webHost, webEnabled)
+	}
+	gotMB, gotDom, masterSecret, err := mgr.ConsumeMailboxSSOToken(ctx, rawSSO)
+	if err != nil {
+		t.Fatalf("ConsumeMailboxSSOToken gagal: %v", err)
+	}
+	if gotMB.ID != mb.ID || gotDom.ID != dom.ID || masterSecret == "" {
+		t.Fatalf("hasil ConsumeMailboxSSOToken tidak valid")
+	}
+	if _, _, _, err := mgr.ConsumeMailboxSSOToken(ctx, rawSSO); !errors.Is(err, store.ErrWebmailSSOTokenInvalid) {
+		t.Fatalf("replay token SSO seharusnya ditolak, didapat: %v", err)
+	}
+
+	// 5. Simpan sesi webmail lalu uji pencabutan saat ganti password via UpdateMailbox.
+	sessToken := "wm-session-token-1"
+	if err := st.CreateWebmailSession(ctx, sessToken, &store.WebmailSession{
+		MailboxID:    mb.ID,
+		Email:        mb.Email,
+		IMAPUsername: mb.Email,
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+	}, "StrongPass!123"); err != nil {
+		t.Fatalf("gagal membuat sesi webmail uji: %v", err)
+	}
+	if _, err := mgr.UpdateMailbox(ctx, mb.ID, "Alice Updated", 2048, true, "NewPass!4567"); err != nil {
+		t.Fatalf("UpdateMailbox ganti password gagal: %v", err)
+	}
+	if _, _, err := st.GetWebmailSession(ctx, sessToken); !errors.Is(err, store.ErrWebmailSessionNotFound) {
+		t.Fatalf("sesi webmail seharusnya dicabut setelah ganti password, didapat: %v", err)
+	}
+
+	// Uji UpdateOwnMailboxProfile (password lama salah ditolak, benar diterima).
+	if _, err := mgr.UpdateOwnMailboxProfile(ctx, mb.ID, "Alice Self", "<p>Salam</p>", "block", "SalahPass!1", "Another!9999"); err == nil {
+		t.Fatal("UpdateOwnMailboxProfile seharusnya menolak password saat ini yang salah")
+	}
+	profMB, err := mgr.UpdateOwnMailboxProfile(ctx, mb.ID, "Alice Self", "<p>Salam</p>", "block", "NewPass!4567", "FinalPass!888")
+	if err != nil {
+		t.Fatalf("UpdateOwnMailboxProfile valid gagal: %v", err)
+	}
+	if profMB.DisplayName != "Alice Self" || profMB.ExternalImagesPolicy != "block" {
+		t.Fatalf("profil mailbox tidak diperbarui sesuai harapan: %+v", profMB)
+	}
+	if _, _, err := mgr.AuthenticateMailbox(ctx, "alice@example.com", "FinalPass!888"); err != nil {
+		t.Fatalf("login dengan password baru gagal: %v", err)
+	}
+
+	// Uji mailbox nonaktif ditolak login.
+	if _, err := mgr.UpdateMailbox(ctx, mb.ID, "Alice Self", 2048, false, ""); err != nil {
+		t.Fatalf("gagal menonaktifkan mailbox: %v", err)
+	}
+	if _, _, err := mgr.AuthenticateMailbox(ctx, "alice@example.com", "FinalPass!888"); err == nil {
+		t.Fatal("AuthenticateMailbox seharusnya menolak mailbox nonaktif")
+	}
+
+	// Aktifkan kembali mailbox lalu nonaktifkan domain untuk menguji penolakan domain nonaktif.
+	if _, err := mgr.UpdateMailbox(ctx, mb.ID, "Alice Self", 2048, true, ""); err != nil {
+		t.Fatalf("gagal mengaktifkan kembali mailbox: %v", err)
+	}
+	domDisabled, err := st.GetMailDomain(ctx, dom.ID)
+	if err != nil {
+		t.Fatalf("gagal membaca domain: %v", err)
+	}
+	domDisabled.Active = false
+	if err := st.UpdateMailDomainPolicy(ctx, domDisabled); err != nil {
+		t.Fatalf("gagal menonaktifkan domain: %v", err)
+	}
+	if _, _, err := mgr.AuthenticateMailbox(ctx, "alice@example.com", "FinalPass!888"); err == nil {
+		t.Fatal("AuthenticateMailbox seharusnya menolak domain nonaktif")
+	}
+
+	// Aktifkan kembali domain dan uji rotasi DKIM pada bulan yang sama (fp202612b).
+	domDisabled.Active = true
+	if err := st.UpdateMailDomainPolicy(ctx, domDisabled); err != nil {
+		t.Fatalf("gagal mengaktifkan kembali domain: %v", err)
+	}
+	rotatedDom, dkimSpec, err := mgr.RotateDKIM(ctx, dom.ID)
+	if err != nil {
+		t.Fatalf("RotateDKIM gagal: %v", err)
+	}
+	if rotatedDom.DKIMSelector != "fp202612b" || !strings.HasPrefix(dkimSpec.FQDN, "fp202612b._domainkey.example.com") {
+		t.Fatalf("selector hasil rotasi tidak sesuai: %s spec=%+v", rotatedDom.DKIMSelector, dkimSpec)
+	}
+	if selMap := mustReadString(t, filepath.Join(paths.MailConfigDir, "dkim_selectors.map")); !strings.Contains(selMap, "example.com fp202612b") {
+		t.Fatalf("dkim_selectors.map tidak diperbarui setelah rotasi: %q", selMap)
+	}
+
+	// 6. Hapus domain beserta Maildir dan pastikan berkas DKIM + vhost + Maildir ikut terhapus.
+	oldKeyPath := filepath.FromSlash(dom.DKIMKeyPath)
+	newKeyPath := filepath.FromSlash(rotatedDom.DKIMKeyPath)
+	if err := mgr.DeleteDomain(ctx, dom.ID, true); err != nil {
+		t.Fatalf("DeleteDomain gagal: %v", err)
+	}
+	for _, p := range []string{
+		oldKeyPath,
+		newKeyPath,
+		filepath.Join(paths.NginxAvailDir, "fikpanel-webmail-example.com.conf"),
+		filepath.Join(paths.NginxEnabDir, "fikpanel-webmail-example.com.conf"),
+		filepath.Join(paths.VmailRoot, "example.com"),
+	} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("berkas/direktori %s seharusnya sudah dihapus, err=%v", p, err)
+		}
+	}
+}
+
+func TestSyncDomainToCloudflarePreservesUnrelatedTXT(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	fakeCF := &fakeCFClient{
+		zones: []cloudflare.Zone{
+			{ID: "zone-123", Name: "example.com"},
+		},
+		records: map[string][]cloudflare.DNSRecord{
+			"zone-123": {
+				{ID: "rec-google", Type: "TXT", Name: "example.com", Content: "google-site-verification=KEEP_ME"},
+				{ID: "rec-spf", Type: "TXT", Name: "example.com", Content: "v=spf1 mx -all"},
+				{ID: "rec-amail", Type: "A", Name: "mail.example.com", Content: "198.51.100.1", Proxied: true},
+			},
+		},
+	}
+
+	mgr := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   &threadSafeMockRunner{},
+		ServerIP: "203.0.113.10",
+		CFClientFactory: func(context.Context) (CloudflareDNSClient, error) {
+			return fakeCF, nil
+		},
+	})
+
+	dom, _, err := mgr.CreateDomain(ctx, "example.com", "", "", true)
+	if err != nil {
+		t.Fatalf("CreateDomain gagal: %v", err)
+	}
+
+	res, err := mgr.SyncDomainToCloudflare(ctx, dom.ID)
+	if err != nil {
+		t.Fatalf("SyncDomainToCloudflare gagal: %v", err)
+	}
+	if res.Created != 4 || res.Updated != 2 {
+		t.Fatalf("jumlah created/updated tidak sesuai: %+v", res)
+	}
+
+	// Pastikan record google-site-verification tidak disentuh atau tertimpa.
+	foundGoogle := false
+	foundAMail := false
+	foundAWebmail := false
+	for _, r := range fakeCF.records["zone-123"] {
+		if r.ID == "rec-google" && r.Content == "google-site-verification=KEEP_ME" {
+			foundGoogle = true
+		}
+		if r.Type == "A" && r.Name == "mail.example.com" {
+			foundAMail = true
+			if r.Proxied || r.Content != "203.0.113.10" {
+				t.Fatalf("record A mail tidak sesuai: %+v", r)
+			}
+		}
+		if r.Type == "A" && r.Name == "webmail.example.com" {
+			foundAWebmail = true
+			if r.Proxied || r.Content != "203.0.113.10" {
+				t.Fatalf("record A webmail tidak sesuai: %+v", r)
+			}
+		}
+	}
+	if !foundGoogle {
+		t.Fatal("record TXT google-site-verification ikut hilang/tertimpa")
+	}
+	if !foundAMail || !foundAWebmail {
+		t.Fatalf("record A mail/webmail tidak ditemukan: mail=%v webmail=%v", foundAMail, foundAWebmail)
+	}
+	for _, s := range fakeCF.saved {
+		if s.ID == "rec-google" {
+			t.Fatal("SaveDNSRecord tidak boleh memodifikasi record TXT non-SPF")
+		}
+	}
+
+	// Sinkronisasi ulang harus idempoten (semua unchanged).
+	res2, err := mgr.SyncDomainToCloudflare(ctx, dom.ID)
+	if err != nil {
+		t.Fatalf("sinkronisasi ulang gagal: %v", err)
+	}
+	if res2.Created != 0 || res2.Updated != 0 {
+		t.Fatalf("sinkronisasi ulang seharusnya tanpa perubahan: %+v", res2)
+	}
+}
+
+func TestQueueAndMailLogs(t *testing.T) {
+	ctx := context.Background()
+	jsonLines := `{"queue_name":"deferred","queue_id":"ABC1234567","arrival_time":1766102400,"message_size":4096,"sender":"noreply@example.com","recipients":[{"address":"user1@dest.example","delay_reason":"Connection timed out"},{"address":"user2@dest.example","delay_reason":"Connection timed out"}]}
+{"queue_name":"active","queue_id":"DEF9876543","arrival_time":1766102500,"message_size":1024,"sender":"alice@example.com","recipients":[{"address":"bob@dest.example"}]}`
+
+	runner := &threadSafeMockRunner{
+		fn: func(name string, args ...string) ([]byte, error) {
+			switch {
+			case name == "postqueue" && len(args) == 1 && args[0] == "-j":
+				return []byte(jsonLines), nil
+			case name == "journalctl":
+				return nil, errors.New("journalctl tidak tersedia")
+			default:
+				return nil, nil
+			}
+		},
+	}
+
+	items, err := ListQueue(ctx, runner)
+	if err != nil {
+		t.Fatalf("ListQueue gagal: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("jumlah antrean seharusnya 2, didapat: %d", len(items))
+	}
+	if items[0].QueueID != "ABC1234567" || items[0].QueueName != "deferred" || items[0].DelayReason != "Connection timed out" || len(items[0].Recipients) != 2 {
+		t.Fatalf("hasil parse item antrean pertama tidak sesuai: %+v", items[0])
+	}
+
+	// Tolak injeksi shell pada queueID tanpa memanggil runner sama sekali.
+	callsBefore := len(runner.getCalls())
+	if err := DeleteQueueItem(ctx, runner, "; rm -rf /"); err == nil {
+		t.Fatal("DeleteQueueItem seharusnya menolak queueID berbahaya")
+	}
+	if len(runner.getCalls()) != callsBefore {
+		t.Fatal("runner tidak boleh dipanggil bila validasi queueID gagal")
+	}
+
+	if err := DeleteQueueItem(ctx, runner, "ABC1234567"); err != nil {
+		t.Fatalf("DeleteQueueItem valid gagal: %v", err)
+	}
+	if err := FlushQueue(ctx, runner); err != nil {
+		t.Fatalf("FlushQueue gagal: %v", err)
+	}
+	if err := DeleteAllQueue(ctx, runner); err != nil {
+		t.Fatalf("DeleteAllQueue gagal: %v", err)
+	}
+
+	// Uji fallback tail berkas log ketika journalctl gagal dan clamp jumlah baris.
+	logFile := filepath.Join(t.TempDir(), "mail.log")
+	var logLines []string
+	for i := 1; i <= 30; i++ {
+		logLines = append(logLines, "line-"+strings.Repeat("x", 4)+"-"+time.Unix(int64(i), 0).UTC().Format("15:04:05"))
+	}
+	if err := os.WriteFile(logFile, []byte(strings.Join(logLines, "\n")+"\n"), 0640); err != nil {
+		t.Fatalf("gagal menulis log uji: %v", err)
+	}
+
+	gotLogs, err := readMailLogsWithPath(ctx, runner, 5, logFile)
+	if err != nil {
+		t.Fatalf("readMailLogsWithPath gagal: %v", err)
+	}
+	if len(gotLogs) != 20 {
+		t.Fatalf("clamp minimum baris seharusnya 20, didapat: %d", len(gotLogs))
+	}
+	if gotLogs[0] != logLines[10] || gotLogs[19] != logLines[29] {
+		t.Fatalf("urutan tail baris log tidak sesuai: awal=%q akhir=%q", gotLogs[0], gotLogs[19])
+	}
+
+	// Verifikasi batas clamp atas 500 diteruskan ke journalctl.
+	_, _ = readMailLogsWithPath(ctx, runner, 999, "")
+	allCalls := runner.getCalls()
+	lastCall := allCalls[len(allCalls)-1]
+	wantJournal := recordedCmd{name: "journalctl", args: []string{"-u", "postfix", "-u", "dovecot", "-u", "rspamd", "-n", "500", "--no-pager"}}
+	if !reflect.DeepEqual(lastCall, wantJournal) {
+		t.Fatalf("argumen journalctl clamp 500 tidak sesuai: got=%+v want=%+v", lastCall, wantJournal)
+	}
+}
+
+func TestImportDMARCBytesDeduplication(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+	now := time.Date(2025, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	mgr := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   &threadSafeMockRunner{},
+		ServerIP: "203.0.113.10",
+		Now:      func() time.Time { return now },
+	})
+	dom, _, err := mgr.CreateDomain(ctx, "example.com", "", "", false)
+	if err != nil {
+		t.Fatalf("CreateDomain gagal: %v", err)
+	}
+
+	xmlData := []byte(`<?xml version="1.0" encoding="UTF-8" ?>
+<feedback>
+  <report_metadata>
+    <org_name>google.com</org_name>
+    <email>noreply-dmarc-support@google.com</email>
+    <report_id>rep-001</report_id>
+    <date_range>
+      <begin>1766016000</begin>
+      <end>1766102400</end>
+    </date_range>
+  </report_metadata>
+  <policy_published>
+    <domain>example.com</domain>
+    <p>none</p>
+    <pct>100</pct>
+  </policy_published>
+  <record>
+    <row>
+      <source_ip>203.0.113.10</source_ip>
+      <count>5</count>
+      <policy_evaluated>
+        <disposition>none</disposition>
+        <dkim>pass</dkim>
+        <spf>pass</spf>
+      </policy_evaluated>
+    </row>
+    <identifiers><header_from>example.com</header_from></identifiers>
+    <auth_results>
+      <dkim><domain>example.com</domain></dkim>
+      <spf><domain>example.com</domain></spf>
+    </auth_results>
+  </record>
+</feedback>`)
+
+	imp1, skip1, err := mgr.ImportDMARCBytes(ctx, dom.ID, "google!example.com!1.xml", xmlData)
+	if err != nil {
+		t.Fatalf("impor pertama DMARC gagal: %v", err)
+	}
+	if imp1 != 1 || skip1 != 0 {
+		t.Fatalf("hasil impor pertama tidak sesuai: imported=%d skipped=%d", imp1, skip1)
+	}
+
+	imp2, skip2, err := mgr.ImportDMARCBytes(ctx, dom.ID, "google!example.com!1.xml", xmlData)
+	if err != nil {
+		t.Fatalf("impor kedua DMARC gagal: %v", err)
+	}
+	if imp2 != 0 || skip2 != 1 {
+		t.Fatalf("deduplikasi impor DMARC gagal: imported=%d skipped=%d", imp2, skip2)
+	}
+
+	summary, reports, err := mgr.GetDMARCAnalytics(ctx, dom.ID, 30)
+	if err != nil {
+		t.Fatalf("GetDMARCAnalytics gagal: %v", err)
+	}
+	if summary.ReportCount != 1 || summary.TotalMessages != 5 || summary.PassCount != 5 || len(reports) != 1 {
+		t.Fatalf("ringkasan analitik DMARC tidak sesuai: %+v len=%d", summary, len(reports))
+	}
+}
+
+func TestStartInstallSSEAndDetectStatus(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	aptLockCalled := false
+	runner := &threadSafeMockRunner{
+		fn: func(name string, args ...string) ([]byte, error) {
+			if name == "getent" {
+				return nil, errors.New("not found")
+			}
+			if name == "systemctl" && len(args) == 2 && args[0] == "is-active" {
+				return []byte("active\n"), nil
+			}
+			return []byte("ok"), nil
+		},
+	}
+
+	mgr := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   runner,
+		ServerIP: "203.0.113.10",
+		Port25Probe: func(context.Context) (bool, string) {
+			return true, "terbuka"
+		},
+		AptLock: func(_ context.Context, fn func() error) error {
+			aptLockCalled = true
+			return fn()
+		},
+	})
+
+	taskID, err := mgr.StartInstall(ctx)
+	if err != nil {
+		t.Fatalf("StartInstall gagal: %v", err)
+	}
+
+	snap, ch, unsub, err := mgr.SubscribeInstallTask(taskID)
+	if err != nil {
+		t.Fatalf("SubscribeInstallTask gagal: %v", err)
+	}
+	defer unsub()
+
+	events := make([]InstallEvent, 0, 16)
+	doneStatus := ""
+	if snap.Status != "running" {
+		doneStatus = snap.Status
+	} else {
+		timeout := time.After(10 * time.Second)
+		for doneStatus == "" {
+			select {
+			case evt, ok := <-ch:
+				if !ok {
+					t.Fatal("channel SSE tertutup sebelum event done diterima")
+				}
+				events = append(events, evt)
+				if evt.Type == "done" {
+					doneStatus = evt.Status
+				}
+			case <-timeout:
+				t.Fatal("waktu tunggu instalasi SSE habis")
+			}
+		}
+	}
+
+	if doneStatus != "success" {
+		t.Fatalf("status instalasi seharusnya success, didapat: %s events=%+v", doneStatus, events)
+	}
+	if !aptLockCalled {
+		t.Fatal("callback AptLock seharusnya dipanggil saat menjalankan apt-get")
+	}
+	if len(snap.Logs)+len(events) == 0 {
+		t.Fatal("log SSE instalasi tidak boleh kosong")
+	}
+
+	// Verifikasi seluruh berkas konfigurasi tertulis dengan benar.
+	for _, p := range []string{
+		filepath.Join(paths.PostfixDir, "fikpanel-mail.cf"),
+		filepath.Join(paths.PostfixDir, "main.cf"),
+		filepath.Join(paths.PostfixDir, "master.cf"),
+		filepath.Join(paths.DovecotConfDir, "99-fikpanel.conf"),
+		filepath.Join(paths.RspamdLocalDir, "dkim_signing.conf"),
+		filepath.Join(paths.RspamdLocalDir, "dmarc.conf"),
+		filepath.Join(paths.RspamdLocalDir, "ratelimit.conf"),
+		filepath.Join(paths.Fail2banDir, "fikpanel-mail.conf"),
+		filepath.Join(paths.MailConfigDir, "master-users"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("berkas konfigurasi hasil instalasi tidak ditemukan: %s (%v)", p, err)
+		}
+	}
+
+	// Verifikasi subscriber setelah selesai dapat me-replay riwayat log.
+	afterSnap, afterCh, afterUnsub, err := mgr.SubscribeInstallTask(taskID)
+	defer afterUnsub()
+	if err != nil || afterSnap.Status != "success" || len(afterSnap.Logs) == 0 {
+		t.Fatalf("replay log setelah selesai tidak sesuai: status=%s logs=%d err=%v", afterSnap.Status, len(afterSnap.Logs), err)
+	}
+	if _, open := <-afterCh; open {
+		t.Fatal("channel subscriber untuk tugas yang sudah selesai harus langsung tertutup")
+	}
+
+	// Tambahkan satu situs dan satu mail domain untuk memastikan AvailableSiteDomains hanya menampilkan situs yang belum dikonfigurasi.
+	if _, err := st.CreateSite(ctx, &store.Site{Domain: "site-free.example", Kind: "static", SSLMode: "none"}); err != nil {
+		t.Fatalf("gagal membuat situs uji 1: %v", err)
+	}
+	if _, err := st.CreateSite(ctx, &store.Site{Domain: "site-used.example", Kind: "static", SSLMode: "none"}); err != nil {
+		t.Fatalf("gagal membuat situs uji 2: %v", err)
+	}
+	if _, _, err := mgr.CreateDomain(ctx, "site-used.example", "", "", false); err != nil {
+		t.Fatalf("gagal membuat mail domain uji: %v", err)
+	}
+	if err := mgr.SaveRelayConfig(ctx, &store.MailRelayConfig{Host: "smtp.relay.example", Port: 587, Username: "apikey", UseTLS: true}, "supersecret"); err != nil {
+		t.Fatalf("SaveRelayConfig gagal: %v", err)
+	}
+
+	status := mgr.DetectStackStatus(ctx, true)
+	if !status.Installed || !status.Ready || status.Port25Open == nil || !*status.Port25Open {
+		t.Fatalf("status stack tidak sesuai: %+v", status)
+	}
+	if !status.RelayConfigured || status.RelayHost != "smtp.relay.example" || !status.RelayHasPassword {
+		t.Fatalf("status relay tidak sesuai: %+v", status)
+	}
+	if !reflect.DeepEqual(status.AvailableSiteDomains, []string{"site-free.example"}) {
+		t.Fatalf("AvailableSiteDomains tidak sesuai: %+v", status.AvailableSiteDomains)
+	}
+
+	// Uji IssueDomainTLS memakai sertifikat yang sudah tersedia (>14 hari).
+	domUsed, err := st.GetMailDomainByName(ctx, "site-used.example")
+	if err != nil {
+		t.Fatalf("gagal membaca domain uji: %v", err)
+	}
+	expectedExpiry := time.Now().UTC().Add(60 * 24 * time.Hour).Truncate(time.Second)
+	writeSelfSignedCert(t, paths.LetsEncryptDir, "mail.site-used.example", expectedExpiry)
+
+	gotExpiry, err := mgr.IssueDomainTLS(ctx, domUsed.ID)
+	if err != nil {
+		t.Fatalf("IssueDomainTLS dengan cert yang ada gagal: %v", err)
+	}
+	if !gotExpiry.Equal(expectedExpiry) {
+		t.Fatalf("waktu kedaluwarsa sertifikat tidak cocok: got=%v want=%v", gotExpiry, expectedExpiry)
+	}
+}

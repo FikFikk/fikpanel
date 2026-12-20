@@ -1,0 +1,735 @@
+package mailserver
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// Batas jumlah baris log yang disimpan dalam memori per tugas instalasi
+	maxInstallLogLines = 2000
+	// Batas buffer channel subscriber SSE per klien agar installer tidak pernah terblokir
+	installEventBufSize = 128
+	// Batas waktu maksimum seluruh proses instalasi stack mail server
+	defaultInstallTimeout = 15 * time.Minute
+
+	// Penanda blok konfigurasi terkelola FikPanel pada berkas Postfix main.cf dan master.cf
+	postfixMainBeginMarker   = "# BEGIN FIKPANEL MAIL"
+	postfixMainEndMarker     = "# END FIKPANEL MAIL"
+	postfixMasterBeginMarker = "# BEGIN FIKPANEL SUBMISSION"
+	postfixMasterEndMarker   = "# END FIKPANEL SUBMISSION"
+)
+
+// StreamingCommandRunner memperluas CommandRunner agar keluaran perintah dapat disiarkan per baris secara realtime.
+type StreamingCommandRunner interface {
+	RunStream(ctx context.Context, env []string, onLine func(line string), name string, args ...string) error
+}
+
+// lineEmitter mengubah stream byte stdout/stderr menjadi baris teks yang aman dipakai paralel dari banyak goroutine.
+type lineEmitter struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	onLine func(string)
+}
+
+// Write menampung byte masuk dan memancarkan setiap baris lengkap yang diakhiri newline.
+func (e *lineEmitter) Write(p []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	n, err := e.buf.Write(p)
+	for {
+		data := e.buf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimRight(string(data[:idx]), "\r")
+		e.buf.Next(idx + 1)
+		if e.onLine != nil && line != "" {
+			e.onLine(line)
+		}
+	}
+	return n, err
+}
+
+// Flush memancarkan sisa teks yang tidak diakhiri newline saat perintah selesai.
+func (e *lineEmitter) Flush() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	line := strings.TrimRight(e.buf.String(), "\r\n")
+	e.buf.Reset()
+	if e.onLine != nil && line != "" {
+		e.onLine(line)
+	}
+}
+
+// RunStream mengeksekusi perintah sistem dengan variabel lingkungan tambahan dan menyiarkan stdout/stderr baris demi baris.
+func (ExecCommandRunner) RunStream(ctx context.Context, env []string, onLine func(line string), name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	emitter := &lineEmitter{onLine: onLine}
+	cmd.Stdout = emitter
+	cmd.Stderr = emitter
+
+	err := cmd.Run()
+	emitter.Flush()
+	return err
+}
+
+// InstallEvent merepresentasikan satu pesan SSE yang dipancarkan selama proses instalasi stack mail server.
+type InstallEvent struct {
+	Type   string `json:"type"`   // "log" | "done"
+	TaskID string `json:"task_id"`
+	Line   string `json:"line,omitempty"`
+	Status string `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+// InstallTask menyimpan status, riwayat log, dan daftar subscriber SSE untuk satu tugas instalasi.
+type InstallTask struct {
+	ID         string   `json:"id"`
+	Status     string   `json:"status"` // "running" | "success" | "failed"
+	Logs       []string `json:"logs"`
+	StartedAt  int64    `json:"started_at"`
+	FinishedAt int64    `json:"finished_at,omitempty"`
+	Error      string   `json:"error,omitempty"`
+
+	subs map[chan InstallEvent]struct{}
+}
+
+// installRegistry mengelola siklus hidup tugas instalasi asinkron secara thread-safe.
+type installRegistry struct {
+	mu           sync.Mutex
+	tasks        map[string]*InstallTask
+	activeTaskID string
+}
+
+// newInstallRegistry membuat registry tugas instalasi baru.
+func newInstallRegistry() *installRegistry {
+	return &installRegistry{
+		tasks: make(map[string]*InstallTask),
+	}
+}
+
+// newInstallTaskID membangkitkan ID tugas instalasi acak berbasis crypto/rand.
+func newInstallTaskID() (string, error) {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("gagal membangkitkan ID tugas instalasi: %w", err)
+	}
+	return "mailinst-" + hex.EncodeToString(raw[:]), nil
+}
+
+// createTask mendaftarkan tugas baru sekaligus menolak eksekusi bila instalasi lain masih berjalan.
+func (r *installRegistry) createTask() (*InstallTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.activeTaskID != "" {
+		if active, ok := r.tasks[r.activeTaskID]; ok && active.Status == "running" {
+			return nil, errors.New("instalasi stack mail server sedang berjalan, tunggu hingga selesai")
+		}
+	}
+
+	id, err := newInstallTaskID()
+	if err != nil {
+		return nil, err
+	}
+	task := &InstallTask{
+		ID:        id,
+		Status:    "running",
+		Logs:      make([]string, 0, 32),
+		StartedAt: time.Now().UTC().Unix(),
+		subs:      make(map[chan InstallEvent]struct{}),
+	}
+	r.tasks[id] = task
+	r.activeTaskID = id
+	return task, nil
+}
+
+// appendLog menambahkan satu baris log ke riwayat tugas dan mengirimkannya ke seluruh subscriber SSE aktif.
+func (r *installRegistry) appendLog(taskID, line string) {
+	clean := strings.TrimRight(line, "\r\n")
+	if clean == "" {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	task, ok := r.tasks[taskID]
+	if !ok {
+		return
+	}
+	if len(task.Logs) >= maxInstallLogLines {
+		copy(task.Logs, task.Logs[1:])
+		task.Logs[len(task.Logs)-1] = clean
+	} else {
+		task.Logs = append(task.Logs, clean)
+	}
+
+	evt := InstallEvent{
+		Type:   "log",
+		TaskID: taskID,
+		Line:   clean,
+	}
+	for ch := range task.subs {
+		select {
+		case ch <- evt:
+		default:
+			// Lewati pengiriman agar subscriber lambat tidak menghambat proses instalasi.
+		}
+	}
+}
+
+// finish menandai tugas sebagai selesai (success/failed), menyiarkan event akhir, lalu menutup seluruh channel subscriber.
+func (r *installRegistry) finish(taskID, status, errMsg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	task, ok := r.tasks[taskID]
+	if !ok {
+		return
+	}
+	task.Status = status
+	task.Error = errMsg
+	task.FinishedAt = time.Now().UTC().Unix()
+	if r.activeTaskID == taskID {
+		r.activeTaskID = ""
+	}
+
+	doneEvt := InstallEvent{
+		Type:   "done",
+		TaskID: taskID,
+		Status: status,
+		Error:  errMsg,
+	}
+	for ch := range task.subs {
+		select {
+		case ch <- doneEvt:
+		default:
+		}
+		close(ch)
+		delete(task.subs, ch)
+	}
+}
+
+// subscribe mengambil snapshot log saat ini dan mendaftarkan channel SSE baru bila tugas masih berjalan.
+func (r *installRegistry) subscribe(taskID string) (InstallTask, <-chan InstallEvent, func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	task, ok := r.tasks[taskID]
+	if !ok {
+		return InstallTask{}, nil, nil, errors.New("tugas instalasi mail server tidak ditemukan")
+	}
+
+	snapshot := InstallTask{
+		ID:         task.ID,
+		Status:     task.Status,
+		Logs:       append([]string(nil), task.Logs...),
+		StartedAt:  task.StartedAt,
+		FinishedAt: task.FinishedAt,
+		Error:      task.Error,
+	}
+
+	if task.Status != "running" {
+		closed := make(chan InstallEvent)
+		close(closed)
+		return snapshot, closed, func() {}, nil
+	}
+
+	ch := make(chan InstallEvent, installEventBufSize)
+	task.subs[ch] = struct{}{}
+	unsub := func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, exists := task.subs[ch]; exists {
+			delete(task.subs, ch)
+			close(ch)
+		}
+	}
+	return snapshot, ch, unsub, nil
+}
+
+// emitOutputLines memecah byte output gabungan stdout/stderr menjadi panggilan onLine per baris non-kosong.
+func emitOutputLines(out []byte, onLine func(string)) {
+	if onLine == nil || len(out) == 0 {
+		return
+	}
+	for _, raw := range strings.Split(string(out), "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if line != "" {
+			onLine(line)
+		}
+	}
+}
+
+// runInstallCmd menjalankan satu perintah instalasi menggunakan streaming runner bila tersedia.
+func runInstallCmd(ctx context.Context, runner CommandRunner, env []string, onLine func(string), name string, args ...string) error {
+	if runner == nil {
+		return errors.New("runner perintah sistem tidak tersedia")
+	}
+	if sr, ok := runner.(StreamingCommandRunner); ok {
+		return sr.RunStream(ctx, env, onLine, name, args...)
+	}
+	out, err := runner.Run(ctx, name, args...)
+	emitOutputLines(out, onLine)
+	return err
+}
+
+// upsertManagedBlock menyisipkan atau mengganti blok konfigurasi di antara penanda awal dan akhir secara atomik.
+func upsertManagedBlock(path, beginMarker, endMarker, block string) error {
+	var existing string
+	if raw, err := os.ReadFile(path); err == nil {
+		existing = string(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("gagal membaca berkas konfigurasi %s: %w", filepath.Base(path), err)
+	}
+
+	managed := beginMarker + "\n" + strings.TrimRight(block, "\n") + "\n" + endMarker + "\n"
+
+	startIdx := strings.Index(existing, beginMarker)
+	endIdx := -1
+	if startIdx >= 0 {
+		if rel := strings.Index(existing[startIdx:], endMarker); rel >= 0 {
+			endIdx = startIdx + rel + len(endMarker)
+			if endIdx < len(existing) && existing[endIdx] == '\n' {
+				endIdx++
+			}
+		}
+	}
+
+	var updated string
+	switch {
+	case startIdx >= 0 && endIdx > startIdx:
+		updated = existing[:startIdx] + managed + existing[endIdx:]
+	case strings.TrimSpace(existing) == "":
+		updated = managed
+	default:
+		updated = strings.TrimRight(existing, "\n") + "\n\n" + managed
+	}
+
+	return WriteFileAtomic(path, []byte(updated), 0644)
+}
+
+// isDefaultExecRunner menentukan apakah runner adalah implementasi sistem nyata (bukan mock/fake test).
+func isDefaultExecRunner(runner CommandRunner) bool {
+	if runner == nil {
+		return true
+	}
+	_, ok := runner.(ExecCommandRunner)
+	return ok
+}
+
+// StartInstall memulai instalasi asinkron stack Postfix, Dovecot, Rspamd, dan Fail2ban dengan streaming log SSE.
+func (m *Manager) StartInstall(ctx context.Context) (string, error) {
+	if m.cfg.Store == nil {
+		return "", errors.New("store database belum diinisialisasi")
+	}
+
+	task, err := m.installer.createTask()
+	if err != nil {
+		return "", err
+	}
+
+	// Pisahkan konteks latar dari pembatalan HTTP agar koneksi SSE yang terputus tidak memotong proses apt-get.
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultInstallTimeout)
+	go func() {
+		defer cancel()
+		m.executeInstall(bgCtx, task.ID)
+	}()
+
+	return task.ID, nil
+}
+
+// SubscribeInstallTask mengembalikan snapshot log terkini serta channel SSE untuk memantau progres instalasi.
+func (m *Manager) SubscribeInstallTask(taskID string) (InstallTask, <-chan InstallEvent, func(), error) {
+	return m.installer.subscribe(strings.TrimSpace(taskID))
+}
+
+// executeInstall menjalankan tahapan instalasi dan konfigurasi penuh stack mail server secara berurutan.
+func (m *Manager) executeInstall(ctx context.Context, taskID string) {
+	logLine := func(line string) {
+		m.installer.appendLog(taskID, line)
+	}
+
+	// Pada host non-Linux dengan runner default, laporkan secara informatif bahwa stack mail hanya berjalan di Linux.
+	if runtime.GOOS != "linux" && !m.hasCustomRunner {
+		msg := "Instalasi otomatis stack mail server (Postfix/Dovecot/Rspamd) hanya didukung pada server Linux Debian/Ubuntu."
+		logLine(msg)
+		m.installer.finish(taskID, "failed", msg)
+		return
+	}
+
+	runner := m.cfg.Runner
+	if runner == nil {
+		runner = ExecCommandRunner{}
+	}
+
+	logLine("Memulai instalasi stack mail server FikPanel (Postfix, Dovecot, Rspamd, Fail2ban)...")
+
+	// 1. Pastikan pengguna dan grup sistem vmail (UID/GID 5000) serta direktori /var/vmail tersedia.
+	logLine("[1/7] Menyiapkan akun sistem vmail (UID/GID 5000) dan direktori Maildir...")
+	if err := runInstallCmd(ctx, runner, nil, logLine, "getent", "group", "vmail"); err != nil {
+		if err := runInstallCmd(ctx, runner, nil, logLine, "groupadd", "-g", "5000", "vmail"); err != nil {
+			m.installer.finish(taskID, "failed", fmt.Sprintf("gagal membuat grup sistem vmail: %v", err))
+			return
+		}
+	}
+	if err := runInstallCmd(ctx, runner, nil, logLine, "getent", "passwd", "vmail"); err != nil {
+		if err := runInstallCmd(ctx, runner, nil, logLine, "useradd", "-u", "5000", "-g", "5000", "-d", m.cfg.Paths.VmailRoot, "-s", "/usr/sbin/nologin", "-M", "vmail"); err != nil {
+			m.installer.finish(taskID, "failed", fmt.Sprintf("gagal membuat pengguna sistem vmail: %v", err))
+			return
+		}
+	}
+	if err := os.MkdirAll(m.cfg.Paths.VmailRoot, 0750); err != nil {
+		m.installer.finish(taskID, "failed", fmt.Sprintf("gagal membuat direktori penyimpanan vmail: %v", err))
+		return
+	}
+	if err := runInstallCmd(ctx, runner, nil, logLine, "chown", "5000:5000", m.cfg.Paths.VmailRoot); err != nil {
+		logLine(fmt.Sprintf("Peringatan: kepemilikan direktori vmail belum dapat diperbarui: %v", err))
+	}
+
+	// 2. Pasang paket Debian/Ubuntu secara non-interaktif dengan koordinasi aptLock opsional.
+	logLine("[2/7] Memperbarui indeks paket dan memasang postfix, dovecot-imapd, dovecot-lmtpd, rspamd...")
+	aptEnv := []string{"DEBIAN_FRONTEND=noninteractive"}
+	installPkgs := func() error {
+		if err := runInstallCmd(ctx, runner, aptEnv, logLine, "apt-get", "update"); err != nil {
+			return fmt.Errorf("apt-get update gagal: %w", err)
+		}
+		if err := runInstallCmd(ctx, runner, aptEnv, logLine, "apt-get", "install", "-y", "postfix", "dovecot-imapd", "dovecot-lmtpd", "rspamd"); err != nil {
+			return fmt.Errorf("apt-get install paket mail gagal: %w", err)
+		}
+		return nil
+	}
+	var aptErr error
+	if m.cfg.AptLock != nil {
+		aptErr = m.cfg.AptLock(ctx, installPkgs)
+	} else {
+		aptErr = installPkgs()
+	}
+	if aptErr != nil {
+		m.installer.finish(taskID, "failed", aptErr.Error())
+		return
+	}
+
+	// 3. Pastikan master secret Dovecot tersedia dan dapat di-hash dengan {BLF-CRYPT}.
+	logLine("[3/7] Menyiapkan rahasia master-user Dovecot terenkripsi untuk loopback...")
+	masterSecret, err := m.cfg.Store.GetOrCreateMailMasterSecret(ctx)
+	if err != nil {
+		m.installer.finish(taskID, "failed", fmt.Sprintf("gagal menyiapkan master secret Dovecot: %v", err))
+		return
+	}
+	if _, err := HashMailboxPassword(masterSecret); err != nil {
+		m.installer.finish(taskID, "failed", fmt.Sprintf("gagal melakukan hash master secret Dovecot: %v", err))
+		return
+	}
+
+	// 4. Tulis konfigurasi Postfix, submission 465/587, Dovecot, Rspamd, dan Fail2ban.
+	logLine("[4/7] Menulis konfigurasi Postfix, Dovecot, Rspamd, dan Fail2ban...")
+	if err := m.writeStackConfigs(ctx); err != nil {
+		m.installer.finish(taskID, "failed", err.Error())
+		return
+	}
+
+	// 5. Bangun peta virtual domain, mailbox, alias, DKIM, dan SNI lalu jalankan postmap.
+	logLine("[5/7] Menyinkronkan peta Postfix, Dovecot, dan Rspamd...")
+	if err := m.SyncMaps(ctx); err != nil {
+		m.installer.finish(taskID, "failed", fmt.Sprintf("gagal menyinkronkan peta mail server: %v", err))
+		return
+	}
+
+	// 6. Buka port firewall 25, 465, 587, 993 secara best-effort bila UFW terpasang.
+	logLine("[6/7] Membuka port firewall 25, 465, 587, dan 993 (best-effort)...")
+	for _, port := range []string{"25/tcp", "465/tcp", "587/tcp", "993/tcp"} {
+		if err := runInstallCmd(ctx, runner, nil, logLine, "ufw", "allow", port); err != nil {
+			logLine(fmt.Sprintf("Peringatan: melewati aturan UFW untuk port %s (%v)", port, err))
+		}
+	}
+
+	// 7. Aktifkan dan mulai ulang seluruh layanan inti stack mail server.
+	logLine("[7/7] Mengaktifkan dan memulai ulang layanan postfix, dovecot, dan rspamd...")
+	for _, svc := range []string{"postfix", "dovecot", "rspamd"} {
+		if err := runInstallCmd(ctx, runner, nil, logLine, "systemctl", "enable", svc); err != nil {
+			m.installer.finish(taskID, "failed", fmt.Sprintf("gagal mengaktifkan layanan %s: %v", svc, err))
+			return
+		}
+		if err := runInstallCmd(ctx, runner, nil, logLine, "systemctl", "restart", svc); err != nil {
+			m.installer.finish(taskID, "failed", fmt.Sprintf("gagal memulai ulang layanan %s: %v", svc, err))
+			return
+		}
+	}
+	if err := runInstallCmd(ctx, runner, nil, logLine, "systemctl", "reload", "fail2ban"); err != nil {
+		logLine(fmt.Sprintf("Peringatan: reload Fail2ban dilewati (%v)", err))
+	}
+
+	logLine("Instalasi dan konfigurasi stack mail server selesai dengan sukses.")
+	m.installer.finish(taskID, "success", "")
+}
+
+// resolveMailHostname menentukan hostname Postfix yang valid dari domain aktif atau hostname sistem.
+func (m *Manager) resolveMailHostname(ctx context.Context) string {
+	domains, err := m.cfg.Store.ListMailDomains(ctx)
+	if err == nil {
+		for _, d := range domains {
+			if d.MailHostname != "" {
+				if norm, normErr := NormalizeDomain(d.MailHostname); normErr == nil {
+					return norm
+				}
+			}
+			if norm, normErr := NormalizeDomain("mail." + d.Domain); normErr == nil {
+				return norm
+			}
+		}
+	}
+	if host, err := os.Hostname(); err == nil {
+		if norm, normErr := NormalizeDomain(strings.TrimSpace(host)); normErr == nil {
+			return norm
+		}
+	}
+	return "mail.localdomain.local"
+}
+
+// writeStackConfigs menulis seluruh berkas konfigurasi Postfix, Dovecot, Rspamd, dan Fail2ban secara atomik.
+func (m *Manager) writeStackConfigs(ctx context.Context) error {
+	domains, err := m.cfg.Store.ListMailDomains(ctx)
+	if err != nil {
+		return fmt.Errorf("gagal membaca daftar domain email: %w", err)
+	}
+	relay, relayPass, err := m.cfg.Store.GetMailRelayConfigWithSecret(ctx)
+	if err != nil {
+		return fmt.Errorf("gagal membaca konfigurasi SMTP relay: %w", err)
+	}
+	if relay != nil && relay.Host != "" {
+		relay.Password = relayPass
+	}
+
+	hostname := m.resolveMailHostname(ctx)
+	postfixDropIn, err := RenderPostfixDropIn(hostname, m.cfg.Paths, relay)
+	if err != nil {
+		return fmt.Errorf("gagal menyusun konfigurasi Postfix: %w", err)
+	}
+
+	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.PostfixDir, "fikpanel-mail.cf"), []byte(postfixDropIn), 0644); err != nil {
+		return fmt.Errorf("gagal menulis drop-in Postfix: %w", err)
+	}
+	if err := upsertManagedBlock(filepath.Join(m.cfg.Paths.PostfixDir, "main.cf"), postfixMainBeginMarker, postfixMainEndMarker, postfixDropIn); err != nil {
+		return fmt.Errorf("gagal memperbarui main.cf Postfix: %w", err)
+	}
+	if err := upsertManagedBlock(filepath.Join(m.cfg.Paths.PostfixDir, "master.cf"), postfixMasterBeginMarker, postfixMasterEndMarker, RenderPostfixMasterSubmission()); err != nil {
+		return fmt.Errorf("gagal memperbarui master.cf Postfix: %w", err)
+	}
+
+	sniPairs := DiscoverSNICerts(m.cfg.Paths, domains)
+	dovecotConf := RenderDovecotConfig(m.cfg.Paths, sniPairs)
+	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.DovecotConfDir, "99-fikpanel.conf"), []byte(dovecotConf), 0644); err != nil {
+		return fmt.Errorf("gagal menulis konfigurasi Dovecot: %w", err)
+	}
+
+	if err := os.MkdirAll(m.cfg.Paths.RspamdDKIMDir, 0750); err != nil {
+		return fmt.Errorf("gagal membuat direktori kunci DKIM Rspamd: %w", err)
+	}
+	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.RspamdLocalDir, "dkim_signing.conf"), []byte(RenderRspamdDKIMConfig(m.cfg.Paths)), 0644); err != nil {
+		return fmt.Errorf("gagal menulis dkim_signing.conf Rspamd: %w", err)
+	}
+	dmarcConf, ratelimitConf := RenderRspamdDMARCAndRatelimit()
+	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.RspamdLocalDir, "dmarc.conf"), []byte(dmarcConf), 0644); err != nil {
+		return fmt.Errorf("gagal menulis dmarc.conf Rspamd: %w", err)
+	}
+	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.RspamdLocalDir, "ratelimit.conf"), []byte(ratelimitConf), 0644); err != nil {
+		return fmt.Errorf("gagal menulis ratelimit.conf Rspamd: %w", err)
+	}
+	if err := WriteFileAtomic(filepath.Join(m.cfg.Paths.Fail2banDir, "fikpanel-mail.conf"), []byte(RenderFail2banMailJail()), 0644); err != nil {
+		return fmt.Errorf("gagal menulis konfigurasi jail Fail2ban: %w", err)
+	}
+	return nil
+}
+
+// detectBinaryExists memeriksa keberadaan biner layanan stack mail pada PATH atau lokasi standar Debian/Ubuntu.
+func detectBinaryExists(service string) bool {
+	candidates := map[string][]string{
+		"postfix": {"postfix", "/usr/sbin/postfix", "/usr/lib/postfix/sbin/master"},
+		"dovecot": {"dovecot", "/usr/sbin/dovecot"},
+		"rspamd":  {"rspamd", "/usr/bin/rspamd", "/usr/sbin/rspamd", "/usr/bin/rspamc"},
+	}[service]
+
+	for _, c := range candidates {
+		if filepath.IsAbs(c) {
+			if isReadableFile(c) {
+				return true
+			}
+			continue
+		}
+		if _, err := exec.LookPath(c); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// detectServiceStatus memeriksa status instalasi dan keaktifan satu layanan systemd secara aman di seluruh OS.
+func (m *Manager) detectServiceStatus(ctx context.Context, name string) StackServiceStatus {
+	st := StackServiceStatus{Name: name}
+
+	if runtime.GOOS != "linux" && !m.hasCustomRunner {
+		return st
+	}
+
+	runner := m.cfg.Runner
+	if runner == nil {
+		runner = ExecCommandRunner{}
+	}
+
+	if !m.hasCustomRunner {
+		st.Installed = detectBinaryExists(name)
+	}
+
+	out, err := runner.Run(ctx, "systemctl", "is-active", name)
+	state := strings.TrimSpace(strings.ToLower(string(out)))
+	switch state {
+	case "active":
+		st.Installed = true
+		st.Active = true
+	case "inactive", "failed", "activating", "deactivating", "reloading":
+		st.Installed = true
+		st.Active = false
+	default:
+		if err == nil && state != "" {
+			st.Installed = true
+		}
+	}
+
+	return st
+}
+
+// resolveServerIP menentukan alamat IP server dari override konfigurasi, setting database, atau antarmuka jaringan lokal tanpa HTTP eksternal.
+func (m *Manager) resolveServerIP(ctx context.Context) string {
+	if candidate := strings.TrimSpace(m.cfg.ServerIP); net.ParseIP(candidate) != nil {
+		return candidate
+	}
+	if m.cfg.Store != nil {
+		if candidate, err := m.cfg.Store.GetSetting(ctx, "server_ip"); err == nil {
+			trimmed := strings.TrimSpace(candidate)
+			if net.ParseIP(trimmed) != nil {
+				return trimmed
+			}
+		}
+	}
+
+	ifaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	var fallbackIPv6 string
+	for _, addr := range ifaces {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String()
+		}
+		if fallbackIPv6 == "" && ip.IsGlobalUnicast() {
+			fallbackIPv6 = ip.String()
+		}
+	}
+	return fallbackIPv6
+}
+
+// DetectStackStatus mendeteksi kesiapan stack Postfix/Dovecot/Rspamd, konfigurasi relay ter-masking, serta daftar situs yang belum memiliki email.
+func (m *Manager) DetectStackStatus(ctx context.Context, checkPort25 bool) StackStatus {
+	services := make([]StackServiceStatus, 0, 3)
+	allInstalled := true
+	allActive := true
+	for _, svc := range []string{"postfix", "dovecot", "rspamd"} {
+		st := m.detectServiceStatus(ctx, svc)
+		if !st.Installed {
+			allInstalled = false
+		}
+		if !st.Active {
+			allActive = false
+		}
+		services = append(services, st)
+	}
+
+	hostname, _ := os.Hostname()
+	status := StackStatus{
+		Installed:            allInstalled,
+		Ready:                allInstalled && allActive,
+		Services:             services,
+		ServerIP:             m.resolveServerIP(ctx),
+		Hostname:             strings.ToLower(strings.TrimSpace(hostname)),
+		AvailableSiteDomains: []string{},
+	}
+
+	if checkPort25 {
+		probe := m.cfg.Port25Probe
+		if probe == nil {
+			probe = DefaultPort25Probe
+		}
+		open, _ := probe(ctx)
+		status.Port25Open = &open
+	}
+
+	if m.cfg.Store != nil {
+		if relay, err := m.cfg.Store.GetMailRelayConfig(ctx); err == nil && relay != nil {
+			status.RelayConfigured = relay.Host != ""
+			status.RelayHost = relay.Host
+			status.RelayPort = relay.Port
+			status.RelayUsername = relay.Username
+			status.RelayHasPassword = relay.HasPassword
+		}
+
+		configured := make(map[string]struct{})
+		if mailDomains, err := m.cfg.Store.ListMailDomains(ctx); err == nil {
+			for _, d := range mailDomains {
+				configured[strings.ToLower(strings.TrimSpace(d.Domain))] = struct{}{}
+			}
+		}
+
+		if sites, err := m.cfg.Store.ListSites(ctx); err == nil {
+			seen := make(map[string]struct{})
+			for _, s := range sites {
+				norm, err := NormalizeDomain(s.Domain)
+				if err != nil {
+					continue
+				}
+				if _, exists := configured[norm]; exists {
+					continue
+				}
+				if _, dup := seen[norm]; dup {
+					continue
+				}
+				seen[norm] = struct{}{}
+				status.AvailableSiteDomains = append(status.AvailableSiteDomains, norm)
+			}
+			sort.Strings(status.AvailableSiteDomains)
+		}
+	}
+
+	return status
+}
