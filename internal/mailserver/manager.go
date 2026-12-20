@@ -38,6 +38,17 @@ const (
 	defaultMockCertLifetime  = 90 * 24 * time.Hour
 )
 
+var (
+	// ErrInvalidCredentials dikembalikan bila email atau password mailbox tidak valid.
+	ErrInvalidCredentials = errors.New("email atau password tidak valid")
+	// ErrMailboxDisabled dikembalikan bila mailbox, domain, atau portal webmail sedang dinonaktifkan.
+	ErrMailboxDisabled = errors.New("mailbox atau portal webmail sedang dinonaktifkan")
+	// ErrValidation dikembalikan bila input pengguna gagal divalidasi.
+	ErrValidation = errors.New("input tidak valid")
+	// ErrMapSyncFailed dikembalikan bila perubahan password sudah tersimpan di DB tetapi sinkronisasi peta mail gagal.
+	ErrMapSyncFailed = errors.New("sinkronisasi peta server email gagal")
+)
+
 // CloudflareDNSClient mendefinisikan kontrak sempit klien Cloudflare API untuk sinkronisasi DNS domain email.
 type CloudflareDNSClient interface {
 	ListZones(ctx context.Context, serverIP string) ([]cloudflare.Zone, error)
@@ -1400,22 +1411,22 @@ func (m *Manager) AuthenticateMailbox(ctx context.Context, email, password strin
 	}
 	_, _, normEmail, err := NormalizeEmail(email)
 	if err != nil {
-		return nil, nil, errors.New("email atau password tidak valid")
+		return nil, nil, ErrInvalidCredentials
 	}
 
 	mb, err := m.cfg.Store.GetMailMailboxByEmail(ctx, normEmail)
 	if err != nil {
 		if errors.Is(err, store.ErrMailMailboxNotFound) {
-			return nil, nil, errors.New("email atau password tidak valid")
+			return nil, nil, ErrInvalidCredentials
 		}
 		return nil, nil, err
 	}
 	// Verifikasi password lebih dulu agar tidak membocorkan status aktif akun tanpa kredensial sah.
 	if !VerifyMailboxPassword(mb.PasswordHash, password) {
-		return nil, nil, errors.New("email atau password tidak valid")
+		return nil, nil, ErrInvalidCredentials
 	}
 	if !mb.Active {
-		return nil, nil, errors.New("mailbox sedang dinonaktifkan")
+		return nil, nil, fmt.Errorf("%w: mailbox sedang dinonaktifkan", ErrMailboxDisabled)
 	}
 
 	dom, err := m.cfg.Store.GetMailDomain(ctx, mb.DomainID)
@@ -1423,10 +1434,10 @@ func (m *Manager) AuthenticateMailbox(ctx context.Context, email, password strin
 		return nil, nil, err
 	}
 	if !dom.Active {
-		return nil, nil, errors.New("domain email sedang dinonaktifkan")
+		return nil, nil, fmt.Errorf("%w: domain email sedang dinonaktifkan", ErrMailboxDisabled)
 	}
 	if !dom.WebmailEnabled {
-		return nil, nil, errors.New("portal webmail tidak diaktifkan untuk domain ini")
+		return nil, nil, fmt.Errorf("%w: portal webmail tidak diaktifkan untuk domain ini", ErrMailboxDisabled)
 	}
 	return mb, dom, nil
 }
@@ -1481,7 +1492,7 @@ func (m *Manager) ConsumeMailboxSSOToken(ctx context.Context, rawToken string) (
 		return nil, nil, "", err
 	}
 	if !mb.Active {
-		return nil, nil, "", errors.New("mailbox sedang dinonaktifkan")
+		return nil, nil, "", fmt.Errorf("%w: mailbox sedang dinonaktifkan", ErrMailboxDisabled)
 	}
 
 	dom, err := m.cfg.Store.GetMailDomain(ctx, mb.DomainID)
@@ -1489,10 +1500,10 @@ func (m *Manager) ConsumeMailboxSSOToken(ctx context.Context, rawToken string) (
 		return nil, nil, "", err
 	}
 	if !dom.Active {
-		return nil, nil, "", errors.New("domain email sedang dinonaktifkan")
+		return nil, nil, "", fmt.Errorf("%w: domain email sedang dinonaktifkan", ErrMailboxDisabled)
 	}
 	if !dom.WebmailEnabled {
-		return nil, nil, "", errors.New("portal webmail tidak diaktifkan untuk domain ini")
+		return nil, nil, "", fmt.Errorf("%w: portal webmail tidak diaktifkan untuk domain ini", ErrMailboxDisabled)
 	}
 
 	masterSecret, err := m.cfg.Store.GetOrCreateMailMasterSecret(ctx)
@@ -1503,6 +1514,7 @@ func (m *Manager) ConsumeMailboxSSOToken(ctx context.Context, rawToken string) (
 }
 
 // UpdateOwnMailboxProfile memperbarui profil webmail pengguna sendiri dengan verifikasi password lama bila ingin mengganti password.
+// Bila password sudah ter-commit ke database namun sinkronisasi peta gagal, fungsi tetap mengembalikan mailbox terbaru beserta ErrMapSyncFailed.
 func (m *Manager) UpdateOwnMailboxProfile(ctx context.Context, mailboxID int64, displayName, signatureHTML, extImgPolicy, currentPassword, newPassword string) (*store.MailMailbox, error) {
 	if err := m.requireStore(); err != nil {
 		return nil, err
@@ -1514,17 +1526,17 @@ func (m *Manager) UpdateOwnMailboxProfile(ctx context.Context, mailboxID int64, 
 	}
 
 	if strings.ContainsAny(displayName, "\x00\r\n") {
-		return nil, errors.New("nama tampilan mengandung karakter kontrol yang tidak diizinkan")
+		return nil, fmt.Errorf("%w: nama tampilan mengandung karakter kontrol yang tidak diizinkan", ErrValidation)
 	}
 	cleanName := strings.TrimSpace(displayName)
 	if len(cleanName) > maxDisplayNameLen {
-		return nil, fmt.Errorf("nama tampilan maksimal %d karakter", maxDisplayNameLen)
+		return nil, fmt.Errorf("%w: nama tampilan maksimal %d karakter", ErrValidation, maxDisplayNameLen)
 	}
 	if strings.ContainsRune(signatureHTML, 0) {
-		return nil, errors.New("tanda tangan email mengandung karakter NUL yang tidak diizinkan")
+		return nil, fmt.Errorf("%w: tanda tangan email mengandung karakter NUL yang tidak diizinkan", ErrValidation)
 	}
 	if len(signatureHTML) > maxSignatureHTMLLen {
-		return nil, fmt.Errorf("tanda tangan email maksimal %d byte", maxSignatureHTMLLen)
+		return nil, fmt.Errorf("%w: tanda tangan email maksimal %d byte", ErrValidation, maxSignatureHTMLLen)
 	}
 
 	policy := strings.ToLower(strings.TrimSpace(extImgPolicy))
@@ -1537,17 +1549,17 @@ func (m *Manager) UpdateOwnMailboxProfile(ctx context.Context, mailboxID int64, 
 	switch policy {
 	case "ask", "block", "allow":
 	default:
-		return nil, errors.New("kebijakan gambar eksternal harus 'ask', 'block', atau 'allow'")
+		return nil, fmt.Errorf("%w: kebijakan gambar eksternal harus 'ask', 'block', atau 'allow'", ErrValidation)
 	}
 
 	var newHash string
 	if newPassword != "" {
 		if currentPassword == "" || !VerifyMailboxPassword(mb.PasswordHash, currentPassword) {
-			return nil, errors.New("password saat ini tidak cocok")
+			return nil, fmt.Errorf("%w: password saat ini tidak cocok", ErrInvalidCredentials)
 		}
 		newHash, err = HashMailboxPassword(newPassword)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
 	}
 
@@ -1558,9 +1570,14 @@ func (m *Manager) UpdateOwnMailboxProfile(ctx context.Context, mailboxID int64, 
 		if m.cfg.MailSvc != nil {
 			m.cfg.MailSvc.Forget(-mailboxID)
 		}
-		if err := m.SyncMaps(ctx); err != nil {
-			return nil, err
+		updated, gerr := m.cfg.Store.GetMailMailbox(ctx, mailboxID)
+		if gerr != nil {
+			return nil, gerr
 		}
+		if err := m.SyncMaps(ctx); err != nil {
+			return updated, fmt.Errorf("%w: %v", ErrMapSyncFailed, err)
+		}
+		return updated, nil
 	}
 	return m.cfg.Store.GetMailMailbox(ctx, mailboxID)
 }

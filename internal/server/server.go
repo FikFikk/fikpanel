@@ -813,6 +813,10 @@ func (s *Server) registerRoutes() {
 
 	// Portal webmail standalone (/webmail/api/* dan aset statis terisolasi di bawah /webmail/)
 	s.registerWebmailRoutes()
+	// Catch-all lintas metode agar rute /webmail/api/* tak dikenal selalu membalas 404 JSON (tidak jatuh ke HTML admin)
+	s.mux.HandleFunc("/webmail/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "endpoint webmail tidak ditemukan"})
+	})
 	s.mux.HandleFunc("GET /webmail", func(w http.ResponseWriter, r *http.Request) {
 		target := "/webmail/"
 		if r.URL.RawQuery != "" {
@@ -820,9 +824,14 @@ func (s *Server) registerRoutes() {
 		}
 		http.Redirect(w, r, target, http.StatusFound)
 	})
-	s.mux.HandleFunc("GET /webmail/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/webmail/api/") {
+	// Daftarkan tanpa metode agar tidak bentrok dengan catch-all /webmail/api/ pada ServeMux Go 1.22+
+	s.mux.HandleFunc("/webmail/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/webmail/api" || strings.HasPrefix(r.URL.Path, "/webmail/api/") {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "endpoint webmail tidak ditemukan"})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "metode HTTP tidak diizinkan"})
 			return
 		}
 		w.Header().Set("Content-Security-Policy", webmailCSP)

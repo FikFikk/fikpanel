@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -578,5 +579,225 @@ func TestWebmailPortalEndToEndIMAP(t *testing.T) {
 		fmt.Sprintf(`{"folder":"INBOX","uids":[%d],"add":["seen"]}`, uid), ck, true))
 	if flagRec.Code != http.StatusOK {
 		t.Fatalf("POST /webmail/api/messages/flags gagal: %d %s", flagRec.Code, flagRec.Body.String())
+	}
+}
+
+func TestWebmailPortalTrustedClientIPRateLimit(t *testing.T) {
+	srv, _, _, _, cleanup := newWebmailTestFixture(t)
+	defer cleanup()
+
+	// 1. Dari proxy loopback 127.0.0.1, X-Real-IP berbeda harus memiliki bucket rate limit terpisah
+	for i := range 10 {
+		body := fmt.Sprintf(`{"email":"u%d@example.test","password":"wrong"}`, i)
+		req := webmailReq(http.MethodPost, "/webmail/api/auth/login", body, nil, false)
+		req.RemoteAddr = "127.0.0.1:4444"
+		req.Header.Set("X-Real-IP", "203.0.113.1")
+		rec := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("percobaan loopback ke-%d harus 401, dapat %d", i+1, rec.Code)
+		}
+	}
+
+	reqBlocked := webmailReq(http.MethodPost, "/webmail/api/auth/login", `{"email":"blocked@example.test","password":"wrong"}`, nil, false)
+	reqBlocked.RemoteAddr = "127.0.0.1:4444"
+	reqBlocked.Header.Set("X-Real-IP", "203.0.113.1")
+	recBlocked := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("X-Real-IP 203.0.113.1 ke-11 harus 429, dapat %d", recBlocked.Code)
+	}
+
+	reqOther := webmailReq(http.MethodPost, "/webmail/api/auth/login", `{"email":"other@example.test","password":"wrong"}`, nil, false)
+	reqOther.RemoteAddr = "127.0.0.1:4444"
+	reqOther.Header.Set("X-Real-IP", "203.0.113.2")
+	recOther := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recOther, reqOther)
+	if recOther.Code != http.StatusUnauthorized {
+		t.Fatalf("X-Real-IP berbeda dari loopback tidak boleh ikut terkunci (harus 401), dapat %d", recOther.Code)
+	}
+
+	// Fallback X-Forwarded-For valid pertama saat X-Real-IP kosong
+	reqXFF := webmailReq(http.MethodGet, "/", "", nil, false)
+	reqXFF.RemoteAddr = "127.0.0.1:4444"
+	reqXFF.Header.Set("X-Forwarded-For", "bukan-ip, 198.51.100.7, 10.0.0.1")
+	if got := trustedClientIP(reqXFF); got != "198.51.100.7" {
+		t.Fatalf("fallback X-Forwarded-For salah: dapat %q", got)
+	}
+
+	// 2. Dari remote non-loopback, header X-Real-IP palsu wajib DIABAIKAN
+	for i := range 10 {
+		body := fmt.Sprintf(`{"email":"spoof%d@example.test","password":"wrong"}`, i)
+		req := webmailReq(http.MethodPost, "/webmail/api/auth/login", body, nil, false)
+		req.RemoteAddr = "192.0.2.9:9999"
+		req.Header.Set("X-Real-IP", fmt.Sprintf("198.51.100.%d", i+10))
+		rec := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("percobaan non-loopback ke-%d harus 401, dapat %d", i+1, rec.Code)
+		}
+	}
+	reqSpoof := webmailReq(http.MethodPost, "/webmail/api/auth/login", `{"email":"spoof-last@example.test","password":"wrong"}`, nil, false)
+	reqSpoof.RemoteAddr = "192.0.2.9:9999"
+	reqSpoof.Header.Set("X-Real-IP", "203.0.113.99")
+	recSpoof := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusTooManyRequests {
+		t.Fatalf("X-Real-IP dari non-loopback wajib diabaikan sehingga IP asli tetap 429, dapat %d", recSpoof.Code)
+	}
+}
+
+func TestWebmailPortalRateLimiterPrune(t *testing.T) {
+	rl := NewRateLimiterWithLimit(10)
+	expired := time.Now().Add(-20 * time.Minute)
+	fresh := time.Now()
+
+	rl.mu.Lock()
+	for i := range rateLimitSweepSize + 50 {
+		rl.attempts[fmt.Sprintf("expired-%d", i)] = []time.Time{expired}
+	}
+	rl.attempts["keep-me"] = []time.Time{fresh}
+	rl.mu.Unlock()
+
+	if !rl.Allow("trigger") {
+		t.Fatal("kunci baru harus diizinkan saat memicu pruning")
+	}
+
+	rl.mu.Lock()
+	sizeAfterPrune := len(rl.attempts)
+	_, hasFresh := rl.attempts["keep-me"]
+	_, hasExpired := rl.attempts["expired-0"]
+	rl.mu.Unlock()
+	if hasExpired || !hasFresh || sizeAfterPrune != 1 {
+		t.Fatalf("pruning kedaluwarsa gagal: size=%d hasFresh=%v hasExpired=%v", sizeAfterPrune, hasFresh, hasExpired)
+	}
+
+	// Uji hard-cap eviction ketika lebih dari 10000 kunci aktif masih dalam jendela 15 menit
+	base := time.Now().Add(-10 * time.Minute)
+	rl.mu.Lock()
+	rl.attempts = make(map[string][]time.Time, rateLimitHardCap+50)
+	for i := range rateLimitHardCap + 50 {
+		rl.attempts[fmt.Sprintf("active-%d", i)] = []time.Time{base.Add(time.Duration(i) * time.Millisecond)}
+	}
+	rl.mu.Unlock()
+
+	rl.RecordFailure("newest-key")
+
+	rl.mu.Lock()
+	sizeAfterCap := len(rl.attempts)
+	_, hasOldest := rl.attempts["active-0"]
+	_, hasNewest := rl.attempts["newest-key"]
+	rl.mu.Unlock()
+	if sizeAfterCap > rateLimitHardCap || hasOldest || !hasNewest {
+		t.Fatalf("eviction hard cap gagal: size=%d hasOldest=%v hasNewest=%v", sizeAfterCap, hasOldest, hasNewest)
+	}
+}
+
+func TestWebmailPortalUnknownAPIRoutesReturn404JSON(t *testing.T) {
+	srv, _, _, _, cleanup := newWebmailTestFixture(t)
+	defer cleanup()
+
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete} {
+		rec := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(rec, webmailReq(method, "/webmail/api/nonexistent", `{}`, nil, true))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s /webmail/api/nonexistent harus 404, dapat %d %s", method, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Fatalf("%s /webmail/api/nonexistent harus JSON, dapat %q body=%s", method, ct, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "endpoint webmail tidak ditemukan") {
+			t.Fatalf("pesan 404 JSON tidak sesuai: %s", rec.Body.String())
+		}
+	}
+}
+
+func TestWebmailPortalProfilePasswordChangeRateLimit(t *testing.T) {
+	srv, _, _, mb, cleanup := newWebmailTestFixture(t)
+	defer cleanup()
+
+	ck := loginWebmailTest(t, srv, mb.Email, "Secret123!")
+
+	for i := range 10 {
+		rec := httptest.NewRecorder()
+		req := webmailReq(http.MethodPut, "/webmail/api/auth/profile",
+			`{"display_name":"Alice","current_password":"WrongPassword","new_password":"NewSecret456!"}`, ck, true)
+		req.RemoteAddr = "198.51.100.44:1234"
+		srv.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("tebakan password lama ke-%d harus 422, dapat %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Percobaan ke-11 wajib 429 bahkan bila current_password kali ini benar
+	rec429 := httptest.NewRecorder()
+	req429 := webmailReq(http.MethodPut, "/webmail/api/auth/profile",
+		`{"display_name":"Alice","current_password":"Secret123!","new_password":"NewSecret456!"}`, ck, true)
+	req429.RemoteAddr = "198.51.100.44:1234"
+	srv.server.Handler.ServeHTTP(rec429, req429)
+	if rec429.Code != http.StatusTooManyRequests {
+		t.Fatalf("percobaan ganti password ke-11 harus 429, dapat %d %s", rec429.Code, rec429.Body.String())
+	}
+
+	// Pembaruan profil tanpa ganti password tidak boleh ikut terblokir limiter pw:
+	recMeta := httptest.NewRecorder()
+	reqMeta := webmailReq(http.MethodPut, "/webmail/api/auth/profile",
+		`{"display_name":"Alice Rename","external_images_policy":"block"}`, ck, true)
+	reqMeta.RemoteAddr = "198.51.100.44:1234"
+	srv.server.Handler.ServeHTTP(recMeta, reqMeta)
+	if recMeta.Code != http.StatusOK {
+		t.Fatalf("pembaruan profil tanpa password harus tetap 200, dapat %d %s", recMeta.Code, recMeta.Body.String())
+	}
+}
+
+func TestWebmailPortalMapSyncFailureStillReissuesCookie(t *testing.T) {
+	srv, _, _, mb, cleanup := newWebmailTestFixture(t)
+	defer cleanup()
+
+	cOld := loginWebmailTest(t, srv, mb.Email, "Secret123!")
+
+	// Arahkan MailConfigDir ke berkas biasa sehingga SyncMaps pasti gagal setelah password ter-commit ke SQLite
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("block"), 0600); err != nil {
+		t.Fatalf("gagal membuat berkas penghalang uji: %v", err)
+	}
+	tmp := t.TempDir()
+	srv.mailSrv = mailserver.NewManager(mailserver.Config{
+		Store:   srv.store,
+		MailSvc: srv.mail,
+		Paths: mailserver.OSPaths{
+			MailConfigDir:  blockingFile,
+			VmailRoot:      filepath.Join(tmp, "vmail"),
+			PostfixDir:     filepath.Join(tmp, "postfix"),
+			DovecotConfDir: filepath.Join(tmp, "dovecot"),
+			RspamdLocalDir: filepath.Join(tmp, "rspamd"),
+			RspamdDKIMDir:  filepath.Join(tmp, "dkim"),
+			Fail2banDir:    filepath.Join(tmp, "fail2ban"),
+			NginxAvailDir:  filepath.Join(tmp, "sites-available"),
+			NginxEnabDir:   filepath.Join(tmp, "sites-enabled"),
+			LetsEncryptDir: filepath.Join(tmp, "letsencrypt"),
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(rec, webmailReq(http.MethodPut, "/webmail/api/auth/profile",
+		`{"display_name":"Alice SyncWarn","current_password":"Secret123!","new_password":"NewSecret789!"}`, cOld, true))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"warning"`) {
+		t.Fatalf("gagal sync peta pasca-commit harus tetap 200 dengan warning, dapat %d %s", rec.Code, rec.Body.String())
+	}
+	cNew := findCookie(rec, webmailCookieName)
+	if cNew == nil || cNew.Value == "" || cNew.Value == cOld.Value {
+		t.Fatalf("cookie baru wajib diterbitkan meski SyncMaps gagal: old=%q new=%+v", cOld.Value, cNew)
+	}
+
+	meOld := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(meOld, webmailReq(http.MethodGet, "/webmail/api/auth/me", "", cOld, false))
+	if meOld.Code != http.StatusUnauthorized {
+		t.Fatalf("cookie lama harus sudah dicabut (401), dapat %d", meOld.Code)
+	}
+	meNew := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(meNew, webmailReq(http.MethodGet, "/webmail/api/auth/me", "", cNew, false))
+	if meNew.Code != http.StatusOK {
+		t.Fatalf("cookie baru harus tetap aktif (200), dapat %d %s", meNew.Code, meNew.Body.String())
 	}
 }

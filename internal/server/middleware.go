@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,11 +20,19 @@ type contextKey string
 
 const userContextKey contextKey = "auth_user"
 
-// RateLimiter mengontrol frekuensi percobaan login gagal per kunci (IP atau email)
+const (
+	rateLimitWindow     = 15 * time.Minute
+	rateLimitSweepEvery = 5 * time.Minute
+	rateLimitSweepSize  = 1000
+	rateLimitHardCap    = 10000
+)
+
+// RateLimiter mengontrol frekuensi percobaan login gagal per kunci (IP atau email) dengan batas memori
 type RateLimiter struct {
 	mu          sync.Mutex
 	attempts    map[string][]time.Time
 	maxAttempts int
+	lastSweep   time.Time
 }
 
 // NewRateLimiter membuat instance rate limiter in-memory dengan batas default 5 gagal / 15 menit
@@ -39,26 +48,85 @@ func NewRateLimiterWithLimit(maxAttempts int) *RateLimiter {
 	return &RateLimiter{
 		attempts:    make(map[string][]time.Time),
 		maxAttempts: maxAttempts,
+		lastSweep:   time.Now(),
+	}
+}
+
+// pruneLocked menghapus kunci kedaluwarsa dan membatasi jumlah kunci maksimum agar memori tetap terkendali
+func (rl *RateLimiter) pruneLocked(now time.Time) {
+	cutoff := now.Add(-rateLimitWindow)
+	for k, list := range rl.attempts {
+		valid := list[:0]
+		for _, t := range list {
+			if t.After(cutoff) {
+				valid = append(valid, t)
+			}
+		}
+		if len(valid) == 0 {
+			delete(rl.attempts, k)
+		} else {
+			rl.attempts[k] = valid
+		}
+	}
+	rl.lastSweep = now
+
+	if len(rl.attempts) <= rateLimitHardCap {
+		return
+	}
+	type entry struct {
+		key    string
+		latest time.Time
+	}
+	entries := make([]entry, 0, len(rl.attempts))
+	for k, list := range rl.attempts {
+		entries = append(entries, entry{key: k, latest: list[len(list)-1]})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].latest.Before(entries[j].latest)
+	})
+	excess := len(rl.attempts) - rateLimitHardCap
+	for i := 0; i < excess; i++ {
+		delete(rl.attempts, entries[i].key)
+	}
+}
+
+// maybeSweepLocked menjalankan pembersihan berkala saat ukuran map atau interval waktu melewati ambang batas
+func (rl *RateLimiter) maybeSweepLocked(now time.Time) {
+	if len(rl.attempts) > rateLimitSweepSize || now.Sub(rl.lastSweep) >= rateLimitSweepEvery {
+		rl.pruneLocked(now)
 	}
 }
 
 // Allow memeriksa apakah kunci masih memiliki kuota percobaan login dalam jendela 15 menit terakhir
 func (rl *RateLimiter) Allow(ip string) bool {
+	return rl.AllowMax(ip, rl.maxAttempts)
+}
+
+// AllowMax memeriksa apakah kunci masih memiliki kuota terhadap batas maxAttempts tertentu per 15 menit
+func (rl *RateLimiter) AllowMax(key string, maxAttempts int) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	now := time.Now()
-	cutoff := now.Add(-15 * time.Minute)
+	rl.maybeSweepLocked(now)
 
+	cutoff := now.Add(-rateLimitWindow)
 	var valid []time.Time
-	for _, t := range rl.attempts[ip] {
+	for _, t := range rl.attempts[key] {
 		if t.After(cutoff) {
 			valid = append(valid, t)
 		}
 	}
-	rl.attempts[ip] = valid
+	if len(valid) == 0 {
+		delete(rl.attempts, key)
+	} else {
+		rl.attempts[key] = valid
+	}
 
-	limit := rl.maxAttempts
+	limit := maxAttempts
+	if limit <= 0 {
+		limit = rl.maxAttempts
+	}
 	if limit <= 0 {
 		limit = 5
 	}
@@ -69,7 +137,10 @@ func (rl *RateLimiter) Allow(ip string) bool {
 func (rl *RateLimiter) RecordFailure(ip string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	rl.attempts[ip] = append(rl.attempts[ip], time.Now())
+
+	now := time.Now()
+	rl.attempts[ip] = append(rl.attempts[ip], now)
+	rl.maybeSweepLocked(now)
 }
 
 // ResetMembersihkan rekaman gagal setelah login berhasil
@@ -100,6 +171,26 @@ func isHTTPSRequest(r *http.Request) bool {
 		return true
 	}
 	return isLoopbackRemote(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+// trustedClientIP membaca IP klien dari X-Real-IP atau entri valid pertama X-Forwarded-For hanya bila koneksi datang dari proxy loopback
+func trustedClientIP(r *http.Request) string {
+	if isLoopbackRemote(r) {
+		if raw := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); raw != "" {
+			if ip := net.ParseIP(raw); ip != nil {
+				return ip.String()
+			}
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			for _, part := range strings.Split(xff, ",") {
+				raw := strings.Trim(strings.TrimSpace(part), "[]")
+				if ip := net.ParseIP(raw); ip != nil {
+					return ip.String()
+				}
+			}
+		}
+	}
+	return getIP(r)
 }
 
 // AuthMiddleware memverifikasi cookie sesi login pengguna

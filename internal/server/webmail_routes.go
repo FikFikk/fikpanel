@@ -230,7 +230,7 @@ func (s *Server) handleWebmailLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := getIP(r)
+	ip := trustedClientIP(r)
 	if !s.webmailLimiter.Allow(ip) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{
 			"error": "terlalu banyak percobaan login gagal, coba lagi nanti",
@@ -258,12 +258,20 @@ func (s *Server) handleWebmailLogin(w http.ResponseWriter, r *http.Request) {
 
 	mb, dom, err := s.mailSrv.AuthenticateMailbox(r.Context(), email, in.Password)
 	if err != nil {
-		s.webmailLimiter.RecordFailure(ip)
-		if email != "" {
-			s.webmailLimiter.RecordFailure(emailKey)
+		if errors.Is(err, mailserver.ErrInvalidCredentials) ||
+			errors.Is(err, mailserver.ErrMailboxDisabled) ||
+			errors.Is(err, mailserver.ErrValidation) {
+			s.webmailLimiter.RecordFailure(ip)
+			if email != "" {
+				s.webmailLimiter.RecordFailure(emailKey)
+			}
+			_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.login_fail", email, false, "Login webmail gagal (IP: "+ip+")", nil)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+			return
 		}
-		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.login_fail", email, false, "Login webmail gagal (IP: "+ip+")", nil)
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		// Jangan membakar kuota rate limit atau membocorkan detail error internal database/sistem
+		log.Printf("webmail login: gangguan internal: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "terjadi gangguan internal saat autentikasi webmail"})
 		return
 	}
 
@@ -310,7 +318,7 @@ func (s *Server) handleWebmailSSO(w http.ResponseWriter, r *http.Request) {
 
 	mb, _, masterSecret, err := s.mailSrv.ConsumeMailboxSSOToken(r.Context(), token)
 	if err != nil {
-		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.sso_fail", "", false, "Penukaran token SSO gagal (IP: "+getIP(r)+")", nil)
+		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.sso_fail", "", false, "Penukaran token SSO gagal (IP: "+trustedClientIP(r)+")", nil)
 		failSSO("token SSO webmail tidak valid atau telah kedaluwarsa")
 		return
 	}
@@ -375,6 +383,18 @@ func (s *Server) handleWebmailUpdateProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	ip := trustedClientIP(r)
+	pwKey := "pw:" + strconv.FormatInt(p.Mailbox.ID, 10)
+	pwIPKey := "pwip:" + ip
+	if in.NewPassword != "" {
+		if !s.webmailLimiter.AllowMax(pwKey, 10) || !s.webmailLimiter.AllowMax(pwIPKey, 10) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": "terlalu banyak percobaan penggantian password gagal, coba lagi nanti",
+			})
+			return
+		}
+	}
+
 	updated, err := s.mailSrv.UpdateOwnMailboxProfile(
 		r.Context(),
 		p.Mailbox.ID,
@@ -384,22 +404,38 @@ func (s *Server) handleWebmailUpdateProfile(w http.ResponseWriter, r *http.Reque
 		in.CurrentPassword,
 		in.NewPassword,
 	)
+	var warning string
 	if err != nil {
-		msg := err.Error()
 		switch {
+		case errors.Is(err, mailserver.ErrMapSyncFailed) && updated != nil:
+			// Password sudah ter-commit dan sesi lama sudah dicabut; tetap lanjutkan penerbitan cookie baru
+			log.Printf("webmail profile: sinkronisasi peta gagal pasca ganti password %s: %v", updated.Email, err)
+			warning = "password berhasil diubah, namun sinkronisasi peta server email gagal — hubungi administrator bila koneksi IMAP bermasalah"
 		case errors.Is(err, store.ErrMailMailboxNotFound):
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": msg})
-		case strings.Contains(msg, "password saat ini"):
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": msg})
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": store.ErrMailMailboxNotFound.Error()})
+			return
+		case errors.Is(err, mailserver.ErrInvalidCredentials):
+			if in.NewPassword != "" {
+				s.webmailLimiter.RecordFailure(pwKey)
+				s.webmailLimiter.RecordFailure(pwIPKey)
+			}
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "password saat ini tidak cocok"})
+			return
+		case errors.Is(err, mailserver.ErrValidation):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
 		default:
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+			log.Printf("webmail profile: gangguan internal saat memperbarui profil mailbox %d: %v", p.Mailbox.ID, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal memperbarui profil mailbox"})
+			return
 		}
-		return
 	}
 
 	isSSO := p.Session.IsSSO
 	// UpdateMailMailboxProfile mencabut seluruh sesi lama saat password berubah, sehingga pemanggil wajib diberi cookie baru
 	if in.NewPassword != "" {
+		s.webmailLimiter.Reset(pwKey)
+		s.webmailLimiter.Reset(pwIPKey)
 		if err := s.createAndSetWebmailSession(w, r, updated, updated.Email, in.NewPassword, false, webmailLoginTTL); err != nil {
 			log.Printf("webmail profile: gagal menerbitkan ulang sesi setelah ganti password: %v", err)
 			clearWebmailCookie(w, r)
@@ -409,15 +445,19 @@ func (s *Server) handleWebmailUpdateProfile(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		isSSO = false
-		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.password_change", updated.Email, true, "Password mailbox diubah dari portal webmail", nil)
+		_ = s.store.RecordAudit(r.Context(), "webmail", "webmail.password_change", updated.Email, true, "Password mailbox diubah dari portal webmail (IP: "+ip+")", nil)
 	}
 
 	used := s.mailSrv.MeasureMailboxUsage(p.Domain.Domain, updated.LocalPart)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":      true,
 		"mailbox": webmailMailboxDTO(updated, p.Domain, used, isSSO),
-	})
+	}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleWebmailListFolders mengambil daftar folder IMAP mailbox beserta jumlah pesan dan belum dibaca
