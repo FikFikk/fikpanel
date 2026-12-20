@@ -750,3 +750,220 @@ func TestStartInstallSSEAndDetectStatus(t *testing.T) {
 		t.Fatalf("waktu kedaluwarsa sertifikat tidak cocok: got=%v want=%v", gotExpiry, expectedExpiry)
 	}
 }
+
+func TestWebmailACMEChallengeAndSANCertFallback(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	// Verifikasi blok ACME muncul sebelum catch-all 404 pada HTTP-only.
+	httpConf, err := RenderWebmailNginxVhost("webmail.example.com", 1405, "", "")
+	if err != nil {
+		t.Fatalf("RenderWebmailNginxVhost HTTP gagal: %v", err)
+	}
+	acmeBlock := "location ^~ /.well-known/acme-challenge/ {\n        root /var/www/html;\n        allow all;\n    }"
+	acmeIdxHTTP := strings.Index(httpConf, acmeBlock)
+	catchAllIdx := strings.Index(httpConf, "location / {\n        return 404;\n    }")
+	if acmeIdxHTTP < 0 || catchAllIdx < 0 || acmeIdxHTTP > catchAllIdx {
+		t.Fatalf("blok ACME HTTP-only tidak berada sebelum catch-all 404:\n%s", httpConf)
+	}
+
+	// Verifikasi blok ACME muncul sebelum redirect HTTPS pada server blok port 80.
+	httpsConf, err := RenderWebmailNginxVhost("webmail.example.com", 1405, "/etc/letsencrypt/live/mail.example.com/fullchain.pem", "/etc/letsencrypt/live/mail.example.com/privkey.pem")
+	if err != nil {
+		t.Fatalf("RenderWebmailNginxVhost HTTPS gagal: %v", err)
+	}
+	acmeIdxHTTPS := strings.Index(httpsConf, acmeBlock)
+	redirIdx := strings.Index(httpsConf, "return 301 https://$host$request_uri;")
+	if acmeIdxHTTPS < 0 || redirIdx < 0 || acmeIdxHTTPS > redirIdx {
+		t.Fatalf("blok ACME HTTPS tidak berada sebelum redirect 301:\n%s", httpsConf)
+	}
+
+	// Hanya tulis sertifikat SAN di direktori mail.example.com (bukan webmail.example.com).
+	certDir := filepath.Join(paths.LetsEncryptDir, "mail.example.com")
+	writeSelfSignedCert(t, paths.LetsEncryptDir, "mail.example.com", time.Now().UTC().Add(60*24*time.Hour))
+
+	runner := &threadSafeMockRunner{}
+	availPath, err := WriteWebmailNginxVhost(ctx, paths, runner, "example.com", "mail.example.com", "webmail.example.com", 1405)
+	if err != nil {
+		t.Fatalf("WriteWebmailNginxVhost fallback SAN gagal: %v", err)
+	}
+	written := mustReadString(t, availPath)
+	if !strings.Contains(written, filepath.ToSlash(filepath.Join(certDir, "fullchain.pem"))) ||
+		!strings.Contains(written, filepath.ToSlash(filepath.Join(certDir, "privkey.pem"))) {
+		t.Fatalf("WriteWebmailNginxVhost tidak memakai sertifikat SAN mail.example.com:\n%s", written)
+	}
+
+	// Pastikan IssueDomainTLS meneruskan --cert-name <mailHost> ke certbot.
+	mgr := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   runner,
+		ServerIP: "203.0.113.10",
+	})
+	dom, _, err := mgr.CreateDomain(ctx, "nocert.example", "", "", true)
+	if err != nil {
+		t.Fatalf("CreateDomain gagal: %v", err)
+	}
+	if _, err := mgr.IssueDomainTLS(ctx, dom.ID); err != nil {
+		t.Fatalf("IssueDomainTLS certbot mock gagal: %v", err)
+	}
+	foundCertName := false
+	for _, call := range runner.getCalls() {
+		if call.name != "certbot" {
+			continue
+		}
+		for i := 0; i < len(call.args)-1; i++ {
+			if call.args[i] == "--cert-name" && call.args[i+1] == "mail.nocert.example" {
+				foundCertName = true
+			}
+		}
+	}
+	if !foundCertName {
+		t.Fatalf("IssueDomainTLS tidak meneruskan --cert-name mail.nocert.example ke certbot: %+v", runner.getCalls())
+	}
+}
+
+func TestSaveRelayConfigUpdatesDropInBeforePostfixReload(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	dropInPath := filepath.Join(paths.PostfixDir, "fikpanel-mail.cf")
+	mainCFPath := filepath.Join(paths.PostfixDir, "main.cf")
+	if err := WriteFileAtomic(dropInPath, []byte("# lama\n"), 0644); err != nil {
+		t.Fatalf("gagal menyiapkan drop-in awal: %v", err)
+	}
+
+	var dropInAtReload string
+	var mainCFAtReload string
+	runner := &threadSafeMockRunner{
+		fn: func(name string, args ...string) ([]byte, error) {
+			if name == "systemctl" && len(args) == 2 && args[0] == "reload" && args[1] == "postfix" {
+				if data, err := os.ReadFile(dropInPath); err == nil {
+					dropInAtReload = string(data)
+				}
+				if data, err := os.ReadFile(mainCFPath); err == nil {
+					mainCFAtReload = string(data)
+				}
+			}
+			return nil, nil
+		},
+	}
+
+	mgr := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   runner,
+		ServerIP: "203.0.113.10",
+	})
+
+	err := mgr.SaveRelayConfig(ctx, &store.MailRelayConfig{
+		Host:     "smtp.newrelay.example",
+		Port:     587,
+		Username: "apikey",
+		UseTLS:   true,
+	}, "relay-secret-123")
+	if err != nil {
+		t.Fatalf("SaveRelayConfig gagal: %v", err)
+	}
+
+	wantRelayLine := "relayhost = [smtp.newrelay.example]:587"
+	if !strings.Contains(dropInAtReload, wantRelayLine) {
+		t.Fatalf("fikpanel-mail.cf belum memuat relayhost baru saat postfix di-reload:\n%s", dropInAtReload)
+	}
+	if !strings.Contains(mainCFAtReload, wantRelayLine) {
+		t.Fatalf("main.cf belum memuat relayhost baru saat postfix di-reload:\n%s", mainCFAtReload)
+	}
+}
+
+func TestDeleteDomainDKIMPrefixIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	mgr := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   &threadSafeMockRunner{},
+		ServerIP: "203.0.113.10",
+		Now:      func() time.Time { return time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC) },
+	})
+
+	dom, _, err := mgr.CreateDomain(ctx, "example.com", "", "", false)
+	if err != nil {
+		t.Fatalf("CreateDomain example.com gagal: %v", err)
+	}
+	otherKey := filepath.Join(paths.RspamdDKIMDir, "example.com.au.fp202612.key")
+	if err := WriteDKIMPrivateKey(otherKey, []byte("OTHER-DOMAIN-KEY")); err != nil {
+		t.Fatalf("gagal menulis kunci domain lain: %v", err)
+	}
+	ownKey := filepath.FromSlash(dom.DKIMKeyPath)
+
+	if err := mgr.DeleteDomain(ctx, dom.ID, false); err != nil {
+		t.Fatalf("DeleteDomain example.com gagal: %v", err)
+	}
+	if _, err := os.Lstat(ownKey); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("kunci milik example.com seharusnya terhapus, err=%v", err)
+	}
+	if got := mustReadString(t, otherKey); got != "OTHER-DOMAIN-KEY" {
+		t.Fatalf("kunci milik example.com.au tidak boleh berubah atau terhapus, didapat: %q", got)
+	}
+}
+
+func TestCreateDomainDuplicateAndConcurrentPreservesKey(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	paths := newTempOSPaths(t)
+
+	mgr := NewManager(Config{
+		Store:    st,
+		Paths:    paths,
+		Runner:   &threadSafeMockRunner{},
+		ServerIP: "203.0.113.10",
+		Now:      func() time.Time { return time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC) },
+	})
+
+	const workers = 4
+	type createRes struct {
+		dom *store.MailDomain
+		err error
+	}
+	results := make([]createRes, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			dom, _, err := mgr.CreateDomain(ctx, "race.example", "", "", false)
+			results[idx] = createRes{dom: dom, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var winner *store.MailDomain
+	successCount := 0
+	for _, res := range results {
+		if res.err == nil {
+			successCount++
+			winner = res.dom
+		}
+	}
+	if successCount != 1 || winner == nil {
+		t.Fatalf("tepat satu CreateDomain harus menang, didapat: %d", successCount)
+	}
+
+	keyPath := filepath.FromSlash(winner.DKIMKeyPath)
+	originalKey := mustReadString(t, keyPath)
+
+	// Panggilan duplikat berikutnya tidak boleh menghapus atau menimpa kunci milik pemenang.
+	if _, _, err := mgr.CreateDomain(ctx, "race.example", "", "", false); !errors.Is(err, store.ErrMailDomainExists) {
+		t.Fatalf("CreateDomain duplikat seharusnya mengembalikan ErrMailDomainExists, didapat: %v", err)
+	}
+	if afterKey := mustReadString(t, keyPath); afterKey != originalKey {
+		t.Fatal("kunci privat DKIM domain pemenang berubah atau terhapus setelah CreateDomain duplikat")
+	}
+}

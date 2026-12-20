@@ -670,7 +670,7 @@ func TestWriteAndRemoveWebmailNginxVhostWithRollback(t *testing.T) {
 	certPath, keyPath := writeDummyCertPair(t, paths.LetsEncryptDir, "webmail.example.com")
 
 	runner := &mockCommandRunner{}
-	availPath, err := WriteWebmailNginxVhost(context.Background(), paths, runner, "example.com", "webmail.example.com", 8080)
+	availPath, err := WriteWebmailNginxVhost(context.Background(), paths, runner, "example.com", "mail.example.com", "webmail.example.com", 8080)
 	if err != nil {
 		t.Fatalf("WriteWebmailNginxVhost gagal: %v", err)
 	}
@@ -700,7 +700,7 @@ func TestWriteAndRemoveWebmailNginxVhostWithRollback(t *testing.T) {
 			return nil, nil
 		},
 	}
-	if _, err := WriteWebmailNginxVhost(context.Background(), paths, failRunner, "example.com", "webmail.example.com", 9090); err == nil {
+	if _, err := WriteWebmailNginxVhost(context.Background(), paths, failRunner, "example.com", "mail.example.com", "webmail.example.com", 9090); err == nil {
 		t.Fatal("seharusnya gagal bila nginx -t mengembalikan error")
 	}
 	restored := mustReadString(t, availPath)
@@ -709,7 +709,7 @@ func TestWriteAndRemoveWebmailNginxVhostWithRollback(t *testing.T) {
 	}
 
 	// Uji rollback untuk vhost baru (berkas harus ikut dibersihkan).
-	if _, err := WriteWebmailNginxVhost(context.Background(), paths, failRunner, "new.example", "webmail.new.example", 8080); err == nil {
+	if _, err := WriteWebmailNginxVhost(context.Background(), paths, failRunner, "new.example", "mail.new.example", "webmail.new.example", 8080); err == nil {
 		t.Fatal("seharusnya gagal bila nginx -t gagal pada vhost baru")
 	}
 	newAvail := filepath.Join(paths.NginxAvailDir, "fikpanel-webmail-new.example.conf")
@@ -733,7 +733,7 @@ func TestWriteAndRemoveWebmailNginxVhostWithRollback(t *testing.T) {
 			return nil, nil
 		},
 	}
-	_, rbErr := WriteWebmailNginxVhost(context.Background(), paths, rbFailRunner, "broken.example", "webmail.broken.example", 8080)
+	_, rbErr := WriteWebmailNginxVhost(context.Background(), paths, rbFailRunner, "broken.example", "mail.broken.example", "webmail.broken.example", 8080)
 	if rbErr == nil || !strings.Contains(rbErr.Error(), "rollback vhost gagal") || strings.Contains(rbErr.Error(), "telah di-rollback") {
 		t.Fatalf("error rollback seharusnya dilaporkan eksplisit tanpa klaim rollback sukses, didapat: %v", rbErr)
 	}

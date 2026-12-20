@@ -270,25 +270,30 @@ func (m *Manager) SaveRelayConfig(ctx context.Context, cfg *store.MailRelayConfi
 	if err := m.cfg.Store.SaveMailRelayConfig(ctx, &clean, cleanPass); err != nil {
 		return err
 	}
-	if err := m.SyncMaps(ctx); err != nil {
-		return err
-	}
 
-	// Perbarui berkas drop-in Postfix bila sudah pernah terpasang pada direktori konfigurasi.
+	// Perbarui berkas drop-in Postfix dan main.cf lebih dulu sebelum SyncMaps me-reload Postfix.
 	dropInPath := filepath.Join(m.cfg.Paths.PostfixDir, "fikpanel-mail.cf")
 	if isReadableFile(dropInPath) {
 		saved, savedPass, err := m.cfg.Store.GetMailRelayConfigWithSecret(ctx)
-		if err == nil {
-			if saved != nil && saved.Host != "" {
-				saved.Password = savedPass
-			}
-			if content, rerr := RenderPostfixDropIn(m.resolveMailHostname(ctx), m.cfg.Paths, saved); rerr == nil {
-				_ = WriteFileAtomic(dropInPath, []byte(content), 0644)
-				_ = upsertManagedBlock(filepath.Join(m.cfg.Paths.PostfixDir, "main.cf"), postfixMainBeginMarker, postfixMainEndMarker, content)
-			}
+		if err != nil {
+			return fmt.Errorf("gagal membaca ulang konfigurasi SMTP relay: %w", err)
+		}
+		if saved != nil && saved.Host != "" {
+			saved.Password = savedPass
+		}
+		content, rerr := RenderPostfixDropIn(m.resolveMailHostname(ctx), m.cfg.Paths, saved)
+		if rerr != nil {
+			return fmt.Errorf("gagal menyusun drop-in Postfix relay: %w", rerr)
+		}
+		if err := WriteFileAtomic(dropInPath, []byte(content), 0644); err != nil {
+			return fmt.Errorf("gagal memperbarui drop-in Postfix relay: %w", err)
+		}
+		if err := upsertManagedBlock(filepath.Join(m.cfg.Paths.PostfixDir, "main.cf"), postfixMainBeginMarker, postfixMainEndMarker, content); err != nil {
+			return fmt.Errorf("gagal memperbarui blok terkelola main.cf Postfix: %w", err)
 		}
 	}
-	return nil
+
+	return m.SyncMaps(ctx)
 }
 
 // ListDomains mengembalikan seluruh domain email terdaftar beserta jumlah mailbox dan alias.
@@ -386,10 +391,6 @@ func (m *Manager) CreateDomain(ctx context.Context, domain, mailHostname, webmai
 	}
 
 	keyPath := filepath.Join(m.cfg.Paths.RspamdDKIMDir, normDomain+"."+selector+".key")
-	if err := WriteDKIMPrivateKey(keyPath, privPEM); err != nil {
-		return nil, nil, err
-	}
-
 	dom := &store.MailDomain{
 		Domain:          normDomain,
 		MailHostname:    normMailHost,
@@ -407,8 +408,12 @@ func (m *Manager) CreateDomain(ctx context.Context, domain, mailHostname, webmai
 		DMARCRUA:        "mailto:dmarc@" + normDomain,
 	}
 
+	// Sisipkan baris domain terlebih dulu agar kendala UNIQUE(domain) SQLite mengunci pemenang balapan sebelum kunci DKIM ditulis.
 	if _, err := m.cfg.Store.CreateMailDomain(ctx, dom); err != nil {
-		_ = os.Remove(keyPath)
+		return nil, nil, err
+	}
+	if err := WriteDKIMPrivateKey(keyPath, privPEM); err != nil {
+		_ = m.cfg.Store.DeleteMailDomain(ctx, dom.ID)
 		return nil, nil, err
 	}
 
@@ -418,7 +423,7 @@ func (m *Manager) CreateDomain(ctx context.Context, domain, mailHostname, webmai
 
 	if webmailEnabled {
 		// Kegagalan reload Nginx pada lingkungan dev tanpa Nginx bersifat non-fatal saat pembuatan domain.
-		_, _ = WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, normDomain, normWebmailHost, m.cfg.PanelPort)
+		_, _ = WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, normDomain, normMailHost, normWebmailHost, m.cfg.PanelPort)
 	}
 
 	records := m.buildDomainRecords(dom, m.resolveServerIP(ctx))
@@ -469,10 +474,23 @@ func safeSubdirPath(root string, parts ...string) (string, error) {
 
 // removeDomainDKIMKeys menghapus kunci privat DKIM aktif serta sisa kunci hasil rotasi milik domain di dalam RspamdDKIMDir.
 func (m *Manager) removeDomainDKIMKeys(dom *store.MailDomain) {
+	prefix := dom.Domain + "."
+	isOwnedKeyName := func(name string) bool {
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".key") {
+			return false
+		}
+		middle := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".key")
+		// ValidateSelector menolak titik sehingga kunci domain berprefiks serupa (mis. example.com.au) tidak pernah ikut terhapus.
+		_, err := ValidateSelector(middle)
+		return err == nil
+	}
+
 	if dom.DKIMKeyPath != "" {
 		base := filepath.Base(filepath.FromSlash(dom.DKIMKeyPath))
-		if safeKey, err := safeSubdirPath(m.cfg.Paths.RspamdDKIMDir, base); err == nil {
-			_ = os.Remove(safeKey)
+		if isOwnedKeyName(base) {
+			if safeKey, err := safeSubdirPath(m.cfg.Paths.RspamdDKIMDir, base); err == nil {
+				_ = os.Remove(safeKey)
+			}
 		}
 	}
 
@@ -480,16 +498,16 @@ func (m *Manager) removeDomainDKIMKeys(dom *store.MailDomain) {
 	if err != nil {
 		return
 	}
-	prefix := dom.Domain + "."
 	for _, e := range entries {
 		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := e.Name()
-		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".key") {
-			if safeKey, err := safeSubdirPath(m.cfg.Paths.RspamdDKIMDir, name); err == nil {
-				_ = os.Remove(safeKey)
-			}
+		if !isOwnedKeyName(name) {
+			continue
+		}
+		if safeKey, err := safeSubdirPath(m.cfg.Paths.RspamdDKIMDir, name); err == nil {
+			_ = os.Remove(safeKey)
 		}
 	}
 }
@@ -660,7 +678,7 @@ func (m *Manager) UpdateDomainPolicy(ctx context.Context, id int64, in DMARCPoli
 
 	if dom.WebmailEnabled != prevWebmail {
 		if dom.WebmailEnabled {
-			_, _ = WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, dom.Domain, dom.WebmailHostname, m.cfg.PanelPort)
+			_, _ = WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, dom.Domain, dom.MailHostname, dom.WebmailHostname, m.cfg.PanelPort)
 		} else {
 			_ = RemoveWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, dom.Domain)
 		}
@@ -898,7 +916,7 @@ func (m *Manager) SyncWebmailVhost(ctx context.Context, id int64) (string, error
 		}
 		return "", nil
 	}
-	return WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, dom.Domain, dom.WebmailHostname, m.cfg.PanelPort)
+	return WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, dom.Domain, dom.MailHostname, dom.WebmailHostname, m.cfg.PanelPort)
 }
 
 // readCertNotAfter membaca waktu kedaluwarsa sertifikat leaf pertama dari berkas PEM fullchain.
@@ -953,7 +971,7 @@ func (m *Manager) IssueDomainTLS(ctx context.Context, id int64) (time.Time, erro
 			runner = ExecCommandRunner{}
 		}
 
-		args := []string{"certonly"}
+		args := []string{"certonly", "--cert-name", mailHost}
 		if fi, err := os.Stat("/var/www/html"); err == nil && fi.IsDir() {
 			args = append(args, "--webroot", "-w", "/var/www/html")
 		} else {
@@ -979,10 +997,16 @@ func (m *Manager) IssueDomainTLS(ctx context.Context, id int64) (time.Time, erro
 			return time.Time{}, fmt.Errorf("penerbitan sertifikat certbot gagal: %w", err)
 		}
 
-		if notAfter, err := readCertNotAfter(certPath); err == nil {
-			expiresAt = notAfter
+		notAfter, err := readCertNotAfter(certPath)
+		if err != nil {
+			if m.hasCustomRunner {
+				// Izinkan runner pengujian tiruan menyelesaikan alur tanpa menulis sertifikat riil ke disk.
+				expiresAt = m.now().UTC().Add(defaultMockCertLifetime)
+			} else {
+				return time.Time{}, fmt.Errorf("gagal membaca sertifikat TLS hasil certbot di %s: %w", certPath, err)
+			}
 		} else {
-			expiresAt = m.now().UTC().Add(defaultMockCertLifetime)
+			expiresAt = notAfter
 		}
 	}
 
@@ -993,7 +1017,7 @@ func (m *Manager) IssueDomainTLS(ctx context.Context, id int64) (time.Time, erro
 		return time.Time{}, err
 	}
 	if dom.WebmailEnabled {
-		_, _ = WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, dom.Domain, dom.WebmailHostname, m.cfg.PanelPort)
+		_, _ = WriteWebmailNginxVhost(ctx, m.cfg.Paths, m.cfg.Runner, dom.Domain, dom.MailHostname, dom.WebmailHostname, m.cfg.PanelPort)
 	}
 	return expiresAt, nil
 }

@@ -214,6 +214,10 @@ func RenderWebmailNginxVhost(webmailHost string, panelPort int, certPath, keyPat
 		b.WriteString("    listen 80;\n")
 		b.WriteString("    listen [::]:80;\n")
 		fmt.Fprintf(&b, "    server_name %s;\n\n", host)
+		b.WriteString("    location ^~ /.well-known/acme-challenge/ {\n")
+		b.WriteString("        root /var/www/html;\n")
+		b.WriteString("        allow all;\n")
+		b.WriteString("    }\n\n")
 		b.WriteString(locations)
 		b.WriteString("}\n")
 		return b.String(), nil
@@ -222,8 +226,14 @@ func RenderWebmailNginxVhost(webmailHost string, panelPort int, certPath, keyPat
 	b.WriteString("server {\n")
 	b.WriteString("    listen 80;\n")
 	b.WriteString("    listen [::]:80;\n")
-	fmt.Fprintf(&b, "    server_name %s;\n", host)
-	b.WriteString("    return 301 https://$host$request_uri;\n")
+	fmt.Fprintf(&b, "    server_name %s;\n\n", host)
+	b.WriteString("    location ^~ /.well-known/acme-challenge/ {\n")
+	b.WriteString("        root /var/www/html;\n")
+	b.WriteString("        allow all;\n")
+	b.WriteString("    }\n\n")
+	b.WriteString("    location / {\n")
+	b.WriteString("        return 301 https://$host$request_uri;\n")
+	b.WriteString("    }\n")
 	b.WriteString("}\n\n")
 
 	b.WriteString("server {\n")
@@ -243,10 +253,18 @@ func RenderWebmailNginxVhost(webmailHost string, panelPort int, certPath, keyPat
 }
 
 // WriteWebmailNginxVhost menulis vhost webmail secara atomik, mengaktifkannya di sites-enabled, menguji nginx -t dengan rollback otomatis, lalu me-reload Nginx.
-func WriteWebmailNginxVhost(ctx context.Context, paths OSPaths, runner CommandRunner, domain, webmailHost string, panelPort int) (string, error) {
+func WriteWebmailNginxVhost(ctx context.Context, paths OSPaths, runner CommandRunner, domain, mailHost, webmailHost string, panelPort int) (string, error) {
 	normDomain, err := NormalizeDomain(domain)
 	if err != nil {
 		return "", fmt.Errorf("domain vhost webmail tidak valid: %w", err)
+	}
+	normMailHost := "mail." + normDomain
+	if strings.TrimSpace(mailHost) != "" {
+		mh, merr := NormalizeDomain(mailHost)
+		if merr != nil {
+			return "", fmt.Errorf("mail hostname vhost webmail tidak valid: %w", merr)
+		}
+		normMailHost = mh
 	}
 	normWebmailHost, err := NormalizeDomain(webmailHost)
 	if err != nil {
@@ -261,11 +279,19 @@ func WriteWebmailNginxVhost(ctx context.Context, paths OSPaths, runner CommandRu
 
 	var certPath, keyPath string
 	if paths.LetsEncryptDir != "" {
-		candCert := filepath.Join(paths.LetsEncryptDir, normWebmailHost, "fullchain.pem")
-		candKey := filepath.Join(paths.LetsEncryptDir, normWebmailHost, "privkey.pem")
-		if isReadableFile(candCert) && isReadableFile(candKey) {
-			certPath = candCert
-			keyPath = candKey
+		// Prioritaskan sertifikat khusus webmailHost, lalu fallback ke sertifikat SAN bersama pada mailHost.
+		candidates := []string{normWebmailHost}
+		if normMailHost != normWebmailHost {
+			candidates = append(candidates, normMailHost)
+		}
+		for _, host := range candidates {
+			candCert := filepath.Join(paths.LetsEncryptDir, host, "fullchain.pem")
+			candKey := filepath.Join(paths.LetsEncryptDir, host, "privkey.pem")
+			if isReadableFile(candCert) && isReadableFile(candKey) {
+				certPath = candCert
+				keyPath = candKey
+				break
+			}
 		}
 	}
 
