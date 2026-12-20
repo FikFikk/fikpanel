@@ -109,6 +109,23 @@
       border-radius: var(--radius-lg);
     }
 
+    .ms-install-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+
+    .ms-install-title {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+      font-size: var(--text-sm);
+      font-weight: var(--weight-semibold);
+      color: var(--text);
+    }
+
     .ms-install-log {
       margin: 0;
       padding: var(--space-3) var(--space-4);
@@ -177,6 +194,47 @@
       &.is-blocked {
         color: var(--warning-strong);
       }
+
+      &.is-unknown {
+        color: var(--text-muted);
+      }
+    }
+
+    .ms-relay-card-body {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+    }
+
+    .ms-relay-options {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-4);
+    }
+
+    .ms-check-label {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .ms-service-lead {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      min-width: 0;
+    }
+
+    .ms-summary-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+      margin-bottom: var(--space-2);
     }
 
     @media (max-width: 960px) {
