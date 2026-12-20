@@ -63,6 +63,21 @@ export interface InstallStartResponse {
   task_id: string;
 }
 
+export interface InstallTaskSnapshot {
+  id: string;
+  status: 'running' | 'success' | 'failed' | string;
+  logs: string[];
+  total_logs: number;
+  next_offset: number;
+  started_at: number;
+  finished_at?: number;
+  error?: string;
+}
+
+export interface InstallTaskResponse {
+  task: InstallTaskSnapshot | null;
+}
+
 export interface InstallDoneEvent {
   status: 'success' | 'failed' | string;
   error?: string;

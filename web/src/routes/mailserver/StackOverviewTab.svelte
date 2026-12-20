@@ -1,7 +1,13 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { ApiError } from '../../lib/api';
   import { mailserverApi } from '../../lib/mailserver/client';
-  import type { StackServiceStatus, StackStatus, UpdateRelayInput } from '../../lib/mailserver/types';
+  import type {
+    InstallTaskSnapshot,
+    StackServiceStatus,
+    StackStatus,
+    UpdateRelayInput,
+  } from '../../lib/mailserver/types';
   import { confirmDialog } from '../../lib/stores/confirm.svelte';
   import { toast } from '../../lib/stores/toast.svelte';
   import '../../styles/pages/mailserver/shared.css';
@@ -43,14 +49,18 @@
   let lastPropStatus = $state<StackStatus | null>(null);
   let testingPort25 = $state(false);
 
-  // State instalasi 1-klik beserta koneksi SSE log langsung
+  // State instalasi 1-klik beserta koneksi SSE log langsung & fallback polling tahan putus
   let installPhase = $state<InstallPhase>('idle');
   let installTaskId = $state('');
   let installLogs = $state<string[]>([]);
   let installError = $state('');
+  let installPollingMode = $state(false);
   let showInstallConsole = $state(false);
   let startingInstall = $state(false);
   let logContainerEl = $state<HTMLPreElement | null>(null);
+  let installOffset = 0;
+  let pollFailures = 0;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let stopInstallStream: (() => void) | null = null;
   let destroyed = false;
 
@@ -92,10 +102,24 @@
     relayUseTLS = activeStatus.relay_use_tls ?? true;
   });
 
-  onDestroy(() => {
-    destroyed = true;
+  function stopInstallMonitors() {
     stopInstallStream?.();
     stopInstallStream = null;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    installPollingMode = false;
+  }
+
+  // Periksa apakah sudah ada proses instalasi berjalan di latar saat tab dibuka kembali/di-refresh
+  onMount(() => {
+    void resumeLatestInstall(false);
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    stopInstallMonitors();
   });
 
   function extractError(err: unknown, fallback: string): string {
@@ -164,6 +188,128 @@
     }
   }
 
+  function finishInstall(statusVal: string, errText?: string) {
+    stopInstallMonitors();
+    if (destroyed) return;
+    if (statusVal === 'success') {
+      installPhase = 'success';
+      installError = '';
+      toast.success('Instalasi stack Mail Server selesai.');
+    } else {
+      installPhase = 'failed';
+      installError = errText?.trim() || 'Instalasi gagal; periksa rincian log di atas.';
+      toast.error(installError);
+    }
+    probedStatus = null;
+    onRefresh();
+    void scrollLogToBottom();
+  }
+
+  function applyInstallSnapshot(task: InstallTaskSnapshot, appendOnly: boolean) {
+    installTaskId = task.id;
+    showInstallConsole = true;
+    if (appendOnly) {
+      if (task.logs.length > 0) {
+        installLogs = [...installLogs, ...task.logs];
+      }
+    } else {
+      installLogs = [...task.logs];
+    }
+    installOffset = Math.max(installOffset, task.next_offset || installLogs.length);
+    void scrollLogToBottom();
+  }
+
+  // Fallback polling JSON tiap 2 detik agar proses apt-get panjang tetap terpantau walau proxy/Cloudflare memutus SSE
+  function startInstallPolling(taskId: string) {
+    if (destroyed || installPhase !== 'running') return;
+    stopInstallStream?.();
+    stopInstallStream = null;
+    installPollingMode = true;
+    pollFailures = 0;
+
+    const pollOnce = async () => {
+      if (destroyed || installPhase !== 'running' || installTaskId !== taskId) return;
+      try {
+        const res = await mailserverApi.getInstallTask(taskId, installOffset);
+        if (destroyed || installPhase !== 'running' || installTaskId !== taskId) return;
+        pollFailures = 0;
+        const task = res.task;
+        if (!task) {
+          finishInstall('failed', 'Status tugas instalasi tidak ditemukan di server.');
+          return;
+        }
+        applyInstallSnapshot(task, true);
+        if (task.status === 'success' || task.status === 'failed') {
+          finishInstall(task.status, task.error);
+          return;
+        }
+      } catch {
+        pollFailures++;
+        if (pollFailures >= 10) {
+          finishInstall('failed', 'Koneksi ke server terputus saat memantau instalasi. Muat ulang halaman untuk melihat status terbaru.');
+          return;
+        }
+      }
+      if (!destroyed && installPhase === 'running' && installTaskId === taskId) {
+        pollTimer = setTimeout(() => {
+          void pollOnce();
+        }, 2000);
+      }
+    };
+
+    void pollOnce();
+  }
+
+  function attachInstallStream(taskId: string) {
+    stopInstallMonitors();
+    installTaskId = taskId;
+    installPhase = 'running';
+    showInstallConsole = true;
+
+    stopInstallStream = mailserverApi.streamInstall(
+      taskId,
+      {
+        onLog: (line, seq) => {
+          if (destroyed) return;
+          if (seq !== undefined && seq <= installOffset) return;
+          installLogs = [...installLogs, line];
+          installOffset = seq !== undefined ? seq : installOffset + 1;
+          void scrollLogToBottom();
+        },
+        onDone: (evt) => {
+          finishInstall(evt.status, evt.error);
+        },
+        onError: () => {
+          if (destroyed || installPhase !== 'running') return;
+          // Beralih otomatis ke polling JSON tanpa menandai gagal saat SSE terputus oleh proxy/jaringan
+          startInstallPolling(taskId);
+        },
+      },
+      installOffset,
+    );
+  }
+
+  async function resumeLatestInstall(showFinished: boolean) {
+    try {
+      const res = await mailserverApi.getLatestInstall(0);
+      if (destroyed || !res.task) return;
+      const task = res.task;
+      if (task.status === 'running') {
+        installOffset = 0;
+        installError = '';
+        applyInstallSnapshot(task, false);
+        attachInstallStream(task.id);
+      } else if (showFinished) {
+        installOffset = 0;
+        applyInstallSnapshot(task, false);
+        installPhase = task.status === 'success' ? 'success' : 'failed';
+        installError = task.error?.trim() || '';
+      }
+    } catch {
+      // Abaikan bila gagal memeriksa riwayat instalasi awal
+    }
+  }
+
   async function handleStartInstall() {
     if (startingInstall || installPhase === 'running') return;
 
@@ -178,53 +324,25 @@
     }
 
     startingInstall = true;
+    stopInstallMonitors();
     installError = '';
     installLogs = [];
     installTaskId = '';
+    installOffset = 0;
     showInstallConsole = true;
 
     try {
       const res = await mailserverApi.startInstall();
       if (destroyed) return;
-      installTaskId = res.task_id;
-      installPhase = 'running';
-
-      stopInstallStream?.();
-      stopInstallStream = mailserverApi.streamInstall(res.task_id, {
-        onLog: (line) => {
-          if (destroyed) return;
-          installLogs = [...installLogs, line];
-          void scrollLogToBottom();
-        },
-        onDone: (evt) => {
-          stopInstallStream = null;
-          if (destroyed) return;
-          if (evt.status === 'success') {
-            installPhase = 'success';
-            toast.success('Instalasi stack Mail Server selesai.');
-            probedStatus = null;
-            onRefresh();
-          } else {
-            installPhase = 'failed';
-            installError = evt.error?.trim() || 'Instalasi gagal; periksa rincian log di atas.';
-            toast.error(installError);
-          }
-          void scrollLogToBottom();
-        },
-        onError: (ev) => {
-          if (destroyed || installPhase !== 'running') return;
-          // Abaikan gangguan sementara saat EventSource masih mencoba reconnect (CONNECTING)
-          const target = ev.target as EventSource | null;
-          if (!target || target.readyState !== EventSource.CLOSED) return;
-          stopInstallStream?.();
-          stopInstallStream = null;
-          installPhase = 'failed';
-          installError = 'Koneksi stream log instalasi terputus sebelum proses selesai.';
-          toast.error(installError);
-        },
-      });
+      attachInstallStream(res.task_id);
     } catch (err) {
       if (destroyed) return;
+      // Bila instalasi sebelumnya masih berjalan di latar belakang (409), sambungkan otomatis ke konsol aktif
+      if (err instanceof ApiError && err.status === 409) {
+        toast.info('Menyambungkan kembali ke proses instalasi yang sedang berjalan...');
+        await resumeLatestInstall(true);
+        return;
+      }
       installPhase = 'failed';
       installError = extractError(err, 'Gagal memulai instalasi stack Mail Server.');
       toast.error(installError);
@@ -482,7 +600,7 @@
             {#if installPhase === 'running'}
               <span class="badge badge--info">
                 <span class="spinner" aria-hidden="true"></span>
-                Memasang...
+                {installPollingMode ? 'Memasang (Polling)...' : 'Memasang...'}
               </span>
             {:else if installPhase === 'success'}
               <span class="badge badge--success">Selesai</span>

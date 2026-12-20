@@ -12,6 +12,7 @@ import type {
   DomainDNSResponse,
   InstallDoneEvent,
   InstallStartResponse,
+  InstallTaskResponse,
   IssueTLSResponse,
   ListDomainsResponse,
   ListMailboxesResponse,
@@ -30,19 +31,24 @@ import type {
 } from './types';
 
 export interface InstallStreamHandlers {
-  onLog: (line: string) => void;
+  onLog: (line: string, seq?: number) => void;
   onDone: (event: InstallDoneEvent) => void;
   onError?: (err: Event) => void;
 }
 
-/** Susun URL SSE log instalasi stack mail server. */
-export function installStreamUrl(taskId: string): string {
-  return `/api/mailserver/install/${encodeURIComponent(taskId)}/stream`;
+/** Susun URL SSE log instalasi stack mail server dengan dukungan offset anti-duplikasi. */
+export function installStreamUrl(taskId: string, offset = 0): string {
+  const base = `/api/mailserver/install/${encodeURIComponent(taskId)}/stream`;
+  return offset > 0 ? `${base}?offset=${encodeURIComponent(String(offset))}` : base;
 }
 
 /** Hubungkan ke stream SSE instalasi stack mail server dan kembalikan fungsi pemutus koneksi. */
-export function streamInstall(taskId: string, handlers: InstallStreamHandlers): () => void {
-  const es = new EventSource(installStreamUrl(taskId), { withCredentials: true });
+export function streamInstall(
+  taskId: string,
+  handlers: InstallStreamHandlers,
+  offset = 0,
+): () => void {
+  const es = new EventSource(installStreamUrl(taskId, offset), { withCredentials: true });
   let closed = false;
 
   const close = () => {
@@ -52,11 +58,13 @@ export function streamInstall(taskId: string, handlers: InstallStreamHandlers): 
   };
 
   es.onmessage = (ev) => {
+    const parsedSeq = ev.lastEventId ? Number.parseInt(ev.lastEventId, 10) : Number.NaN;
+    const seq = Number.isFinite(parsedSeq) && parsedSeq > 0 ? parsedSeq : undefined;
     try {
       const parsed = JSON.parse(ev.data);
-      handlers.onLog(typeof parsed === 'string' ? parsed : String(parsed));
+      handlers.onLog(typeof parsed === 'string' ? parsed : String(parsed), seq);
     } catch {
-      handlers.onLog(String(ev.data ?? ''));
+      handlers.onLog(String(ev.data ?? ''), seq);
     }
   };
 
@@ -96,6 +104,19 @@ export const mailserverApi = {
       method: 'POST',
       timeoutMs: 30_000,
     });
+  },
+
+  getLatestInstall(offset = 0, signal?: AbortSignal) {
+    const qs = offset > 0 ? `?offset=${encodeURIComponent(String(offset))}` : '';
+    return apiFetch<InstallTaskResponse>(`/api/mailserver/install/latest${qs}`, { signal, timeoutMs: 15_000 });
+  },
+
+  getInstallTask(taskId: string, offset = 0, signal?: AbortSignal) {
+    const qs = offset > 0 ? `?offset=${encodeURIComponent(String(offset))}` : '';
+    return apiFetch<InstallTaskResponse>(
+      `/api/mailserver/install/${encodeURIComponent(taskId)}${qs}`,
+      { signal, timeoutMs: 15_000 },
+    );
   },
 
   installStreamUrl,

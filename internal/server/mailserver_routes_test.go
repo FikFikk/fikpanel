@@ -695,8 +695,35 @@ func TestMailServerInstallSSEAndConflict(t *testing.T) {
 		t.Fatalf("header X-Accel-Buffering harus 'no', dapat %q", streamRec.Header().Get("X-Accel-Buffering"))
 	}
 	sseBody := streamRec.Body.String()
-	if !strings.Contains(sseBody, "data: ") || !strings.Contains(sseBody, "event: done") || !strings.Contains(sseBody, `"status":"success"`) {
+	if !strings.Contains(sseBody, "id: 1\ndata: ") || !strings.Contains(sseBody, "event: done") || !strings.Contains(sseBody, `"status":"success"`) {
 		t.Fatalf("isi stream SSE tidak sesuai: %s", sseBody)
+	}
+
+	// Endpoint polling JSON status tugas & latest wajib mengembalikan status selesai dan mendukung ?offset=.
+	recStatus := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recStatus, adminMailReq(http.MethodGet, "/api/mailserver/install/"+startResp.TaskID, "", adminCookie, false))
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("GET install status harus 200, dapat %d %s", recStatus.Code, recStatus.Body.String())
+	}
+	var statusResp struct {
+		Task mailserver.InstallTask `json:"task"`
+	}
+	if err := json.Unmarshal(recStatus.Body.Bytes(), &statusResp); err != nil || statusResp.Task.Status != "success" || statusResp.Task.NextOffset == 0 {
+		t.Fatalf("respons status tugas instalasi tidak valid: %+v err=%v", statusResp, err)
+	}
+
+	// Polling dengan offset penuh tidak boleh mengulang baris log lama.
+	recDelta := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recDelta, adminMailReq(http.MethodGet,
+		fmt.Sprintf("/api/mailserver/install/latest?offset=%d", statusResp.Task.NextOffset), "", adminCookie, false))
+	if recDelta.Code != http.StatusOK {
+		t.Fatalf("GET install latest harus 200, dapat %d %s", recDelta.Code, recDelta.Body.String())
+	}
+	var deltaResp struct {
+		Task mailserver.InstallTask `json:"task"`
+	}
+	if err := json.Unmarshal(recDelta.Body.Bytes(), &deltaResp); err != nil || deltaResp.Task.ID != startResp.TaskID || len(deltaResp.Task.Logs) != 0 {
+		t.Fatalf("polling latest pada offset akhir seharusnya 0 baris baru: %+v err=%v", deltaResp, err)
 	}
 }
 

@@ -66,6 +66,8 @@ func (s *Server) registerMailServerRoutes() {
 
 	s.mux.Handle("GET /api/mailserver/status", admin(s.handleMailServerStatus))
 	s.mux.Handle("POST /api/mailserver/install", admin(s.handleMailServerInstall))
+	s.mux.Handle("GET /api/mailserver/install/latest", admin(s.handleMailServerInstallLatest))
+	s.mux.Handle("GET /api/mailserver/install/{id}", admin(s.handleMailServerInstallStatus))
 	s.mux.Handle("GET /api/mailserver/install/{id}/stream", admin(s.handleMailServerInstallStream))
 	s.mux.Handle("PUT /api/mailserver/relay", admin(s.handleMailServerRelayUpdate))
 
@@ -219,7 +221,54 @@ func (s *Server) handleMailServerInstall(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "task_id": taskID})
 }
 
-// handleMailServerInstallStream mengalirkan baris log instalasi dan event akhir done melalui SSE.
+// parseInstallOffset membaca offset baris log dari query ?offset= atau header Last-Event-ID.
+func parseInstallOffset(r *http.Request) int {
+	raw := strings.TrimSpace(r.URL.Query().Get("offset"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	}
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// handleMailServerInstallLatest mengembalikan status tugas instalasi aktif atau terbaru untuk resume setelah refresh.
+func (s *Server) handleMailServerInstallLatest(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMailServer(w) {
+		return
+	}
+	task, ok := s.mailSrv.GetLatestInstallTask(parseInstallOffset(r))
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"task": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+// handleMailServerInstallStatus mengembalikan snapshot status dan log tambahan untuk fallback polling saat SSE terputus.
+func (s *Server) handleMailServerInstallStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMailServer(w) {
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	if taskID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ID tugas instalasi wajib diisi"})
+		return
+	}
+	task, ok := s.mailSrv.GetInstallTask(taskID, parseInstallOffset(r))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tugas instalasi mail server tidak ditemukan"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+// handleMailServerInstallStream mengalirkan baris log instalasi dan event akhir done melalui SSE dengan heartbeat anti-timeout.
 func (s *Server) handleMailServerInstallStream(w http.ResponseWriter, r *http.Request) {
 	if !s.requireMailServer(w) {
 		return
@@ -236,36 +285,57 @@ func (s *Server) handleMailServerInstallStream(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	snap, ch, unsub, err := s.mailSrv.SubscribeInstallTask(taskID)
+	offset := parseInstallOffset(r)
+	snap, ch, unsub, err := s.mailSrv.SubscribeInstallTaskFrom(taskID, offset)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tugas instalasi mail server tidak ditemukan"})
 		return
 	}
 	defer unsub()
 
+	// Lepas WriteTimeout global (180 detik) agar proses apt-get panjang pada SBC/Armbian tidak diputus server Go.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprint(w, ": connected\n\n")
 
-	// Kirim riwayat log yang sudah tercatat sebelum koneksi SSE terhubung.
-	for _, line := range snap.Logs {
+	// Kirim riwayat log yang belum diterima klien beserta id urutan agar reconnect tidak menduplikasi baris.
+	startSeq := snap.NextOffset - len(snap.Logs)
+	if startSeq < 0 {
+		startSeq = 0
+	}
+	for i, line := range snap.Logs {
 		enc, _ := json.Marshal(line)
-		fmt.Fprintf(w, "data: %s\n\n", enc)
+		if _, werr := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", startSeq+i+1, enc); werr != nil {
+			return
+		}
 	}
 	flusher.Flush()
 
 	if snap.Status != "running" {
 		donePayload, _ := json.Marshal(map[string]string{"status": snap.Status, "error": snap.Error})
-		fmt.Fprintf(w, "event: done\ndata: %s\n\n", donePayload)
+		_, _ = fmt.Fprintf(w, "event: done\ndata: %s\n\n", donePayload)
 		flusher.Flush()
 		return
 	}
+
+	// Kirim komentar keepalive setiap 15 detik agar Cloudflare/Nginx tidak memutus stream saat apt-get menjalankan trigger diam.
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-ping.C:
+			if _, werr := fmt.Fprint(w, ": ping\n\n"); werr != nil {
+				return
+			}
+			flusher.Flush()
 		case evt, open := <-ch:
 			if !open {
 				finalSnap, _, finalUnsub, subErr := s.mailSrv.SubscribeInstallTask(taskID)
@@ -273,18 +343,24 @@ func (s *Server) handleMailServerInstallStream(w http.ResponseWriter, r *http.Re
 					finalUnsub()
 				}
 				donePayload, _ := json.Marshal(map[string]string{"status": finalSnap.Status, "error": finalSnap.Error})
-				fmt.Fprintf(w, "event: done\ndata: %s\n\n", donePayload)
+				_, _ = fmt.Fprintf(w, "event: done\ndata: %s\n\n", donePayload)
 				flusher.Flush()
 				return
 			}
 			if evt.Type == "done" {
 				donePayload, _ := json.Marshal(map[string]string{"status": evt.Status, "error": evt.Error})
-				fmt.Fprintf(w, "event: done\ndata: %s\n\n", donePayload)
+				_, _ = fmt.Fprintf(w, "event: done\ndata: %s\n\n", donePayload)
 				flusher.Flush()
 				return
 			}
 			enc, _ := json.Marshal(evt.Line)
-			fmt.Fprintf(w, "data: %s\n\n", enc)
+			if evt.Seq > 0 {
+				if _, werr := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", evt.Seq, enc); werr != nil {
+					return
+				}
+			} else if _, werr := fmt.Fprintf(w, "data: %s\n\n", enc); werr != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

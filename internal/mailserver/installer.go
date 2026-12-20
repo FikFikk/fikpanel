@@ -103,6 +103,7 @@ func (ExecCommandRunner) RunStream(ctx context.Context, env []string, onLine fun
 type InstallEvent struct {
 	Type   string `json:"type"`   // "log" | "done"
 	TaskID string `json:"task_id"`
+	Seq    int    `json:"seq,omitempty"`
 	Line   string `json:"line,omitempty"`
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
@@ -113,11 +114,14 @@ type InstallTask struct {
 	ID         string   `json:"id"`
 	Status     string   `json:"status"` // "running" | "success" | "failed"
 	Logs       []string `json:"logs"`
+	TotalLogs  int      `json:"total_logs"`
+	NextOffset int      `json:"next_offset"`
 	StartedAt  int64    `json:"started_at"`
 	FinishedAt int64    `json:"finished_at,omitempty"`
 	Error      string   `json:"error,omitempty"`
 
-	subs map[chan InstallEvent]struct{}
+	baseOffset int
+	subs       map[chan InstallEvent]struct{}
 }
 
 // installRegistry mengelola siklus hidup tugas instalasi asinkron secara thread-safe.
@@ -125,6 +129,7 @@ type installRegistry struct {
 	mu           sync.Mutex
 	tasks        map[string]*InstallTask
 	activeTaskID string
+	latestTaskID string
 }
 
 // newInstallRegistry membuat registry tugas instalasi baru.
@@ -167,6 +172,7 @@ func (r *installRegistry) createTask() (*InstallTask, error) {
 	}
 	r.tasks[id] = task
 	r.activeTaskID = id
+	r.latestTaskID = id
 	return task, nil
 }
 
@@ -187,13 +193,17 @@ func (r *installRegistry) appendLog(taskID, line string) {
 	if len(task.Logs) >= maxInstallLogLines {
 		copy(task.Logs, task.Logs[1:])
 		task.Logs[len(task.Logs)-1] = clean
+		task.baseOffset++
 	} else {
 		task.Logs = append(task.Logs, clean)
 	}
+	task.TotalLogs++
+	seq := task.TotalLogs
 
 	evt := InstallEvent{
 		Type:   "log",
 		TaskID: taskID,
+		Seq:    seq,
 		Line:   clean,
 	}
 	for ch := range task.subs {
@@ -237,8 +247,71 @@ func (r *installRegistry) finish(taskID, status, errMsg string) {
 	}
 }
 
+// snapshotFromOffset membangun salinan InstallTask dengan potongan log sejak offset global tertentu tanpa duplikasi.
+func snapshotFromOffset(task *InstallTask, offset int) InstallTask {
+	if offset < 0 {
+		offset = 0
+	}
+	startIdx := offset - task.baseOffset
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	var logs []string
+	if startIdx < len(task.Logs) {
+		logs = append([]string(nil), task.Logs[startIdx:]...)
+	} else {
+		logs = []string{}
+	}
+	return InstallTask{
+		ID:         task.ID,
+		Status:     task.Status,
+		Logs:       logs,
+		TotalLogs:  task.TotalLogs,
+		NextOffset: task.TotalLogs,
+		StartedAt:  task.StartedAt,
+		FinishedAt: task.FinishedAt,
+		Error:      task.Error,
+	}
+}
+
+// getTask mengambil snapshot tugas instalasi berdasarkan ID mulai dari offset baris log tertentu.
+func (r *installRegistry) getTask(taskID string, offset int) (InstallTask, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	task, ok := r.tasks[taskID]
+	if !ok {
+		return InstallTask{}, false
+	}
+	return snapshotFromOffset(task, offset), true
+}
+
+// getLatest mengambil snapshot tugas instalasi aktif atau yang terakhir dijalankan.
+func (r *installRegistry) getLatest(offset int) (InstallTask, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	id := r.activeTaskID
+	if id == "" {
+		id = r.latestTaskID
+	}
+	if id == "" {
+		return InstallTask{}, false
+	}
+	task, ok := r.tasks[id]
+	if !ok {
+		return InstallTask{}, false
+	}
+	return snapshotFromOffset(task, offset), true
+}
+
 // subscribe mengambil snapshot log saat ini dan mendaftarkan channel SSE baru bila tugas masih berjalan.
 func (r *installRegistry) subscribe(taskID string) (InstallTask, <-chan InstallEvent, func(), error) {
+	return r.subscribeFrom(taskID, 0)
+}
+
+// subscribeFrom mengambil snapshot log mulai dari offset tertentu dan mendaftarkan channel SSE baru bila tugas masih berjalan.
+func (r *installRegistry) subscribeFrom(taskID string, offset int) (InstallTask, <-chan InstallEvent, func(), error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -247,14 +320,7 @@ func (r *installRegistry) subscribe(taskID string) (InstallTask, <-chan InstallE
 		return InstallTask{}, nil, nil, errors.New("tugas instalasi mail server tidak ditemukan")
 	}
 
-	snapshot := InstallTask{
-		ID:         task.ID,
-		Status:     task.Status,
-		Logs:       append([]string(nil), task.Logs...),
-		StartedAt:  task.StartedAt,
-		FinishedAt: task.FinishedAt,
-		Error:      task.Error,
-	}
+	snapshot := snapshotFromOffset(task, offset)
 
 	if task.Status != "running" {
 		closed := make(chan InstallEvent)
@@ -371,6 +437,21 @@ func (m *Manager) SubscribeInstallTask(taskID string) (InstallTask, <-chan Insta
 	return m.installer.subscribe(strings.TrimSpace(taskID))
 }
 
+// SubscribeInstallTaskFrom mengembalikan snapshot log mulai dari offset tertentu serta channel SSE untuk resume tanpa duplikasi.
+func (m *Manager) SubscribeInstallTaskFrom(taskID string, offset int) (InstallTask, <-chan InstallEvent, func(), error) {
+	return m.installer.subscribeFrom(strings.TrimSpace(taskID), offset)
+}
+
+// GetInstallTask mengembalikan status dan log tambahan tugas instalasi sejak offset tertentu untuk polling tahan putus.
+func (m *Manager) GetInstallTask(taskID string, offset int) (InstallTask, bool) {
+	return m.installer.getTask(strings.TrimSpace(taskID), offset)
+}
+
+// GetLatestInstallTask mengembalikan status tugas instalasi yang sedang berjalan atau terakhir dijalankan.
+func (m *Manager) GetLatestInstallTask(offset int) (InstallTask, bool) {
+	return m.installer.getLatest(offset)
+}
+
 // executeInstall menjalankan tahapan instalasi dan konfigurasi penuh stack mail server secara berurutan.
 func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 	logLine := func(line string) {
@@ -418,12 +499,26 @@ func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 
 	// 2. Pasang paket Debian/Ubuntu secara non-interaktif dengan koordinasi aptLock opsional.
 	logLine("[2/7] Memperbarui indeks paket dan memasang postfix, dovecot-imapd, dovecot-lmtpd, rspamd...")
-	aptEnv := []string{"DEBIAN_FRONTEND=noninteractive"}
+	aptEnv := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l"}
 	installPkgs := func() error {
+		// Pulihkan status dpkg bila proses apt sebelumnya sempat terputus sebelum memulai apt-get.
+		_ = runInstallCmd(ctx, runner, aptEnv, logLine, "dpkg", "--configure", "-a")
 		if err := runInstallCmd(ctx, runner, aptEnv, logLine, "apt-get", "update"); err != nil {
 			return fmt.Errorf("apt-get update gagal: %w", err)
 		}
-		if err := runInstallCmd(ctx, runner, aptEnv, logLine, "apt-get", "install", "-y", "postfix", "dovecot-imapd", "dovecot-lmtpd", "rspamd"); err != nil {
+		if err := runInstallCmd(
+			ctx,
+			runner,
+			aptEnv,
+			logLine,
+			"apt-get",
+			"install",
+			"-y",
+			"--no-install-recommends",
+			"-o", "Dpkg::Options::=--force-confdef",
+			"-o", "Dpkg::Options::=--force-confold",
+			"postfix", "dovecot-imapd", "dovecot-lmtpd", "rspamd",
+		); err != nil {
 			return fmt.Errorf("apt-get install paket mail gagal: %w", err)
 		}
 		return nil
@@ -473,20 +568,27 @@ func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 		}
 	}
 
-	// 7. Aktifkan dan mulai ulang seluruh layanan inti stack mail server.
+	// 7. Aktifkan dan mulai ulang seluruh layanan inti stack mail server; kumpulkan log journalctl bila ada yang gagal.
 	logLine("[7/7] Mengaktifkan dan memulai ulang layanan postfix, dovecot, dan rspamd...")
+	var failedServices []string
 	for _, svc := range []string{"postfix", "dovecot", "rspamd"} {
 		if err := runInstallCmd(ctx, runner, nil, logLine, "systemctl", "enable", svc); err != nil {
-			m.installer.finish(taskID, "failed", fmt.Sprintf("gagal mengaktifkan layanan %s: %v", svc, err))
-			return
+			logLine(fmt.Sprintf("Peringatan: gagal mengaktifkan layanan %s: %v", svc, err))
+			failedServices = append(failedServices, svc)
+			continue
 		}
 		if err := runInstallCmd(ctx, runner, nil, logLine, "systemctl", "restart", svc); err != nil {
-			m.installer.finish(taskID, "failed", fmt.Sprintf("gagal memulai ulang layanan %s: %v", svc, err))
-			return
+			logLine(fmt.Sprintf("Galat: layanan %s gagal dimulai ulang: %v", svc, err))
+			_ = runInstallCmd(ctx, runner, nil, logLine, "journalctl", "-u", svc, "-n", "15", "--no-pager")
+			failedServices = append(failedServices, svc)
 		}
 	}
 	if err := runInstallCmd(ctx, runner, nil, logLine, "systemctl", "reload", "fail2ban"); err != nil {
 		logLine(fmt.Sprintf("Peringatan: reload Fail2ban dilewati (%v)", err))
+	}
+	if len(failedServices) > 0 {
+		m.installer.finish(taskID, "failed", fmt.Sprintf("sebagian layanan gagal aktif (%s); periksa detail log journalctl di atas", strings.Join(failedServices, ", ")))
+		return
 	}
 
 	logLine("Instalasi dan konfigurasi stack mail server selesai dengan sukses.")
