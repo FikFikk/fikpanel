@@ -159,6 +159,7 @@ export class WebmailState {
   private openCtl: AbortController | null = null;
   private es: EventSource | null = null;
   private destroyed = false;
+  private authEpoch = 0;
   private listVersion = 0;
   private pendingMutations = 0;
   private pendingHeadRefresh = false;
@@ -255,6 +256,10 @@ export class WebmailState {
   }
 
   private resetMailboxState() {
+    this.authEpoch++;
+    this.listVersion++;
+    this.pendingMutations = 0;
+    this.pendingHeadRefresh = false;
     this.abortPendingRequests();
     this.disconnectEvents();
     this.msgCache.clear();
@@ -333,16 +338,17 @@ export class WebmailState {
     }
 
     this.authStatus = 'loading';
+    const epoch = ++this.authEpoch;
     try {
       const res = await webmailMe();
-      if (this.destroyed) return;
+      if (this.destroyed || this.authEpoch !== epoch) return;
       this.mailbox = res.mailbox;
       this.authStatus = 'authenticated';
       this.sessionExpiredMsg = '';
       this.connectEvents();
       await Promise.all([this.loadFolders(), this.loadMessages(true)]);
     } catch (err) {
-      if (this.destroyed || isAbortError(err)) return;
+      if (this.destroyed || this.authEpoch !== epoch || isAbortError(err)) return;
       this.mailbox = null;
       this.authStatus = 'unauthenticated';
     }
@@ -350,6 +356,8 @@ export class WebmailState {
 
   destroy() {
     this.destroyed = true;
+    this.authEpoch++;
+    this.pendingMutations = 0;
     this.pendingHeadRefresh = false;
     if (typeof window !== 'undefined') {
       window.removeEventListener(WEBMAIL_UNAUTHORIZED_EVENT, this.unauthorizedHandler);
@@ -360,20 +368,22 @@ export class WebmailState {
   }
 
   async login(email: string, password: string): Promise<boolean> {
+    let epoch = ++this.authEpoch;
     this.authSubmitting = true;
     this.authError = '';
     try {
       const res = await webmailLogin(email.trim(), password);
-      if (this.destroyed) return false;
+      if (this.destroyed || this.authEpoch !== epoch) return false;
       this.resetMailboxState();
+      epoch = this.authEpoch;
       this.mailbox = res.mailbox;
       this.authStatus = 'authenticated';
       this.sessionExpiredMsg = '';
       this.connectEvents();
       await Promise.all([this.loadFolders(), this.loadMessages(true)]);
-      return true;
+      return !this.destroyed && this.authEpoch === epoch;
     } catch (err) {
-      if (!this.destroyed) {
+      if (!this.destroyed && this.authEpoch === epoch) {
         this.authError = errMsg(
           err,
           this.t('Gagal masuk ke portal webmail.', 'Failed to sign in to webmail portal.'),
@@ -381,29 +391,32 @@ export class WebmailState {
       }
       return false;
     } finally {
-      this.authSubmitting = false;
+      if (!this.destroyed && this.authEpoch === epoch) {
+        this.authSubmitting = false;
+      }
     }
   }
 
   async logout() {
+    this.resetMailboxState();
+    this.mailbox = null;
+    this.authStatus = 'unauthenticated';
+    this.authSubmitting = false;
+    this.authError = '';
+    this.sessionExpiredMsg = '';
     try {
       await webmailLogout();
     } catch {
       // Tetap bersihkan state lokal agar pengguna keluar dengan aman
     }
-    if (this.destroyed) return;
-    this.resetMailboxState();
-    this.mailbox = null;
-    this.authStatus = 'unauthenticated';
-    this.authError = '';
-    this.sessionExpiredMsg = '';
   }
 
   async refreshProfile() {
     if (this.authStatus !== 'authenticated' || this.destroyed) return;
+    const epoch = this.authEpoch;
     try {
       const res = await webmailMe();
-      if (!this.destroyed && this.authStatus === 'authenticated') {
+      if (!this.destroyed && this.authEpoch === epoch && this.authStatus === 'authenticated') {
         this.mailbox = res.mailbox;
       }
     } catch {
@@ -412,14 +425,16 @@ export class WebmailState {
   }
 
   async updateProfile(payload: WebmailProfileUpdateInput): Promise<{ ok: boolean; warning?: string; error?: string }> {
+    const epoch = this.authEpoch;
     try {
       const res = await webmailUpdateProfile(payload);
-      if (this.destroyed) return { ok: false };
+      if (this.destroyed || this.authEpoch !== epoch) return { ok: false };
       this.mailbox = res.mailbox;
       if (res.warning) toast.warning(res.warning);
       else toast.success(this.t('Profil webmail berhasil diperbarui.', 'Webmail profile updated.'));
       return { ok: true, warning: res.warning };
     } catch (err) {
+      if (this.destroyed || this.authEpoch !== epoch) return { ok: false };
       const message = errMsg(err, this.t('Gagal memperbarui profil mailbox.', 'Failed to update mailbox profile.'));
       toast.error(message);
       return { ok: false, error: message };
@@ -474,6 +489,7 @@ export class WebmailState {
   // Folder IMAP
   async loadFolders() {
     if (this.authStatus !== 'authenticated' || this.destroyed) return;
+    const epoch = this.authEpoch;
     this.foldersCtl?.abort();
     const ctl = new AbortController();
     this.foldersCtl = ctl;
@@ -481,7 +497,9 @@ export class WebmailState {
 
     try {
       const res = await webmailListFolders(ctl.signal);
-      if (this.destroyed || ctl.signal.aborted || this.authStatus !== 'authenticated') return;
+      if (this.destroyed || this.authEpoch !== epoch || ctl.signal.aborted || this.authStatus !== 'authenticated') {
+        return;
+      }
       this.folders = res.folders ?? [];
       if (this.folders.length > 0 && !this.folders.some((f) => f.name === this.activeFolder)) {
         const inbox =
@@ -499,11 +517,11 @@ export class WebmailState {
         }
       }
     } catch (err) {
-      if (!isAbortError(err) && !this.destroyed && this.authStatus === 'authenticated') {
+      if (!isAbortError(err) && !this.destroyed && this.authEpoch === epoch && this.authStatus === 'authenticated') {
         toast.error(errMsg(err, this.t('Gagal memuat daftar folder.', 'Failed to load folders.')));
       }
     } finally {
-      if (this.foldersCtl === ctl) {
+      if (this.authEpoch === epoch && this.foldersCtl === ctl) {
         this.loadingFolders = false;
         this.foldersCtl = null;
       }
@@ -513,27 +531,34 @@ export class WebmailState {
   async createFolder(name: string): Promise<boolean> {
     const trimmed = name.trim();
     if (!trimmed) return false;
+    const epoch = this.authEpoch;
     try {
       await webmailCreateFolder(trimmed);
+      if (this.destroyed || this.authEpoch !== epoch) return false;
       toast.success(this.t(`Folder "${trimmed}" dibuat.`, `Folder "${trimmed}" created.`));
       await this.loadFolders();
-      return true;
+      return !this.destroyed && this.authEpoch === epoch;
     } catch (err) {
+      if (this.destroyed || this.authEpoch !== epoch) return false;
       toast.error(errMsg(err, this.t('Gagal membuat folder.', 'Failed to create folder.')));
       return false;
     }
   }
 
   async deleteFolder(name: string): Promise<boolean> {
+    const epoch = this.authEpoch;
     try {
       await webmailDeleteFolder(name);
+      if (this.destroyed || this.authEpoch !== epoch) return false;
       toast.success(this.t(`Folder "${name}" dihapus.`, `Folder "${name}" deleted.`));
       if (this.activeFolder === name) {
         await this.selectFolder('INBOX');
+        if (this.destroyed || this.authEpoch !== epoch) return false;
       }
       await this.loadFolders();
-      return true;
+      return !this.destroyed && this.authEpoch === epoch;
     } catch (err) {
+      if (this.destroyed || this.authEpoch !== epoch) return false;
       toast.error(errMsg(err, this.t('Gagal menghapus folder.', 'Failed to delete folder.')));
       return false;
     }
@@ -585,6 +610,7 @@ export class WebmailState {
     if (this.authStatus !== 'authenticated' || this.destroyed) return;
     if (!reset && (this.loadingList || this.loadingMore || this.nextCursor === 0)) return;
 
+    const epoch = this.authEpoch;
     this.headCtl?.abort();
     this.headCtl = null;
     this.listCtl?.abort();
@@ -614,7 +640,13 @@ export class WebmailState {
         },
         ctl.signal,
       );
-      if (this.destroyed || ctl.signal.aborted || this.authStatus !== 'authenticated' || this.activeFolder !== folder) {
+      if (
+        this.destroyed ||
+        this.authEpoch !== epoch ||
+        ctl.signal.aborted ||
+        this.authStatus !== 'authenticated' ||
+        this.activeFolder !== folder
+      ) {
         return;
       }
       this.total = page.total;
@@ -630,12 +662,12 @@ export class WebmailState {
         this.items = merged;
       }
     } catch (err) {
-      if (isAbortError(err) || this.destroyed || this.activeFolder !== folder) return;
+      if (isAbortError(err) || this.destroyed || this.authEpoch !== epoch || this.activeFolder !== folder) return;
       const message = errMsg(err, this.t('Gagal memuat daftar pesan.', 'Failed to load messages.'));
       this.listError = message;
       if (!reset) toast.error(message);
     } finally {
-      if (this.listCtl === ctl) {
+      if (this.authEpoch === epoch && this.listCtl === ctl) {
         this.loadingList = false;
         this.loadingMore = false;
         this.listCtl = null;
@@ -649,6 +681,7 @@ export class WebmailState {
 
   async openMessage(uid: number, opts?: { loadImages?: boolean; markSeen?: boolean }) {
     if (this.authStatus !== 'authenticated' || this.destroyed) return;
+    const epoch = this.authEpoch;
     const folder = this.activeFolder;
     const wantImages = opts?.loadImages ?? shouldAutoLoadImages(this.mailbox?.external_images_policy);
     const wantSeen = opts?.markSeen ?? true;
@@ -672,8 +705,9 @@ export class WebmailState {
         this.activeMessage = { ...reconciled, seen: true };
         this.markLocalSeen([uid], true);
         void webmailSetFlags({ folder, uids: [uid], add: ['seen'], remove: [] }).catch(() => {
+          if (this.destroyed || this.authEpoch !== epoch) return;
           this.restoreCacheEntries(prevCache);
-          if (!this.destroyed && this.activeFolder === folder) {
+          if (this.activeFolder === folder) {
             this.markLocalSeen([uid], false);
           }
         });
@@ -689,7 +723,13 @@ export class WebmailState {
 
     try {
       const msg = await webmailGetMessage(uid, folder, wantImages, { seen: wantSeen, signal: ctl.signal });
-      if (this.destroyed || ctl.signal.aborted || this.authStatus !== 'authenticated' || this.activeFolder !== folder) {
+      if (
+        this.destroyed ||
+        this.authEpoch !== epoch ||
+        ctl.signal.aborted ||
+        this.authStatus !== 'authenticated' ||
+        this.activeFolder !== folder
+      ) {
         return;
       }
       const row = this.items.find((x) => x.uid === uid);
@@ -705,13 +745,13 @@ export class WebmailState {
       }
       this.activeMessage = synced;
     } catch (err) {
-      if (isAbortError(err) || this.destroyed || this.activeFolder !== folder) return;
+      if (isAbortError(err) || this.destroyed || this.authEpoch !== epoch || this.activeFolder !== folder) return;
       if (this.activeUid === uid) {
         this.activeMessage = null;
         this.messageError = errMsg(err, this.t('Gagal membuka isi email.', 'Failed to open message.'));
       }
     } finally {
-      if (this.openCtl === ctl) {
+      if (this.authEpoch === epoch && this.openCtl === ctl) {
         this.loadingMessage = false;
         this.openCtl = null;
       }
@@ -792,6 +832,7 @@ export class WebmailState {
   async setSeen(uids: number[], seen: boolean) {
     const uniqueUids = [...new Set(uids)];
     if (this.authStatus !== 'authenticated' || uniqueUids.length === 0) return;
+    const epoch = this.authEpoch;
     const folder = this.activeFolder;
     const set = new Set(uniqueUids);
 
@@ -814,20 +855,22 @@ export class WebmailState {
         remove: seen ? [] : ['seen'],
       });
     } catch (err) {
+      if (this.destroyed || this.authEpoch !== epoch) return;
       this.restoreCacheEntries(prevCache);
-      if (!this.destroyed && this.activeFolder === folder) {
+      if (this.activeFolder === folder) {
         this.revertLocalSeen(prevSeenByUid, folder);
       }
-      if (!this.destroyed) {
-        toast.error(errMsg(err, this.t('Gagal memperbarui status baca.', 'Failed to update read status.')));
-      }
+      toast.error(errMsg(err, this.t('Gagal memperbarui status baca.', 'Failed to update read status.')));
     } finally {
-      this.endMutation();
+      if (!this.destroyed && this.authEpoch === epoch) {
+        this.endMutation();
+      }
     }
   }
 
   async toggleFlagged(uid: number) {
     if (this.authStatus !== 'authenticated') return;
+    const epoch = this.authEpoch;
     const folder = this.activeFolder;
     const target =
       this.items.find((x) => x.uid === uid) ?? (this.activeMessage?.uid === uid ? this.activeMessage : null);
@@ -850,18 +893,19 @@ export class WebmailState {
         remove: next ? [] : ['flagged'],
       });
     } catch (err) {
+      if (this.destroyed || this.authEpoch !== epoch) return;
       this.restoreCacheEntries(prevCache);
-      if (!this.destroyed && this.activeFolder === folder) {
+      if (this.activeFolder === folder) {
         this.items = this.items.map((it) => (it.uid === uid ? { ...it, flagged: prevFlagged } : it));
         if (this.activeMessage?.uid === uid) {
           this.activeMessage = { ...this.activeMessage, flagged: prevFlagged };
         }
       }
-      if (!this.destroyed) {
-        toast.error(errMsg(err, this.t('Gagal memperbarui tanda bintang.', 'Failed to update star status.')));
-      }
+      toast.error(errMsg(err, this.t('Gagal memperbarui tanda bintang.', 'Failed to update star status.')));
     } finally {
-      this.endMutation();
+      if (!this.destroyed && this.authEpoch === epoch) {
+        this.endMutation();
+      }
     }
   }
 
@@ -931,29 +975,30 @@ export class WebmailState {
       return;
     }
 
+    const epoch = this.authEpoch;
     const snapshot = this.removeUidsOptimistic(uniqueUids);
     this.pendingMutations++;
     try {
       await webmailMove({ folder, uids: uniqueUids, target: targetFolder });
+      if (this.destroyed || this.authEpoch !== epoch) return;
       this.deleteMessageCache(folder, uniqueUids);
-      if (!this.destroyed) {
-        toast.success(
-          this.t(
-            `${uniqueUids.length} pesan dipindahkan ke ${targetFolder}`,
-            `${uniqueUids.length} message(s) moved to ${targetFolder}`,
-          ),
-        );
-        void this.loadFolders();
-      }
+      toast.success(
+        this.t(
+          `${uniqueUids.length} pesan dipindahkan ke ${targetFolder}`,
+          `${uniqueUids.length} message(s) moved to ${targetFolder}`,
+        ),
+      );
+      void this.loadFolders();
     } catch (err) {
-      if (!this.destroyed && this.activeFolder === folder) {
+      if (this.destroyed || this.authEpoch !== epoch) return;
+      if (this.activeFolder === folder) {
         this.restoreRemovedUids(snapshot);
       }
-      if (!this.destroyed) {
-        toast.error(errMsg(err, this.t('Gagal memindahkan pesan.', 'Failed to move messages.')));
-      }
+      toast.error(errMsg(err, this.t('Gagal memindahkan pesan.', 'Failed to move messages.')));
     } finally {
-      this.endMutation();
+      if (!this.destroyed && this.authEpoch === epoch) {
+        this.endMutation();
+      }
     }
   }
 
@@ -963,29 +1008,30 @@ export class WebmailState {
     const folder = this.activeFolder;
     if (this.authStatus !== 'authenticated' || uniqueUids.length === 0) return;
 
+    const epoch = this.authEpoch;
     const snapshot = this.removeUidsOptimistic(uniqueUids);
     this.pendingMutations++;
     try {
       await webmailDelete({ folder, uids: uniqueUids, permanent });
+      if (this.destroyed || this.authEpoch !== epoch) return;
       this.deleteMessageCache(folder, uniqueUids);
-      if (!this.destroyed) {
-        toast.success(
-          permanent
-            ? this.t(`${uniqueUids.length} pesan dihapus permanen`, `${uniqueUids.length} message(s) permanently deleted`)
-            : this.t(`${uniqueUids.length} pesan dipindahkan ke Sampah`, `${uniqueUids.length} message(s) moved to Trash`),
-        );
-        void this.loadFolders();
-        if (permanent) void this.refreshProfile();
-      }
+      toast.success(
+        permanent
+          ? this.t(`${uniqueUids.length} pesan dihapus permanen`, `${uniqueUids.length} message(s) permanently deleted`)
+          : this.t(`${uniqueUids.length} pesan dipindahkan ke Sampah`, `${uniqueUids.length} message(s) moved to Trash`),
+      );
+      void this.loadFolders();
+      if (permanent) void this.refreshProfile();
     } catch (err) {
-      if (!this.destroyed && this.activeFolder === folder) {
+      if (this.destroyed || this.authEpoch !== epoch) return;
+      if (this.activeFolder === folder) {
         this.restoreRemovedUids(snapshot);
       }
-      if (!this.destroyed) {
-        toast.error(errMsg(err, this.t('Gagal menghapus pesan.', 'Failed to delete messages.')));
-      }
+      toast.error(errMsg(err, this.t('Gagal menghapus pesan.', 'Failed to delete messages.')));
     } finally {
-      this.endMutation();
+      if (!this.destroyed && this.authEpoch === epoch) {
+        this.endMutation();
+      }
     }
   }
 
@@ -993,6 +1039,7 @@ export class WebmailState {
   private connectEvents() {
     this.disconnectEvents();
     if (this.destroyed || this.authStatus !== 'authenticated') return;
+    const epoch = this.authEpoch;
     this.liveStatus = 'reconnecting';
 
     let es: EventSource;
@@ -1005,21 +1052,21 @@ export class WebmailState {
     this.es = es;
 
     es.addEventListener('ready', () => {
-      if (this.es === es && !this.destroyed) this.liveStatus = 'live';
+      if (this.es === es && !this.destroyed && this.authEpoch === epoch) this.liveStatus = 'live';
     });
     es.addEventListener('mailbox', () => {
-      if (this.es !== es || this.destroyed || this.authStatus !== 'authenticated') return;
+      if (this.es !== es || this.destroyed || this.authEpoch !== epoch || this.authStatus !== 'authenticated') return;
       void this.loadFolders();
       if (this.activeFolder.toUpperCase() === 'INBOX' && !this.search.trim() && !this.loadingList && !this.loadingMore) {
         void this.refreshHead();
       }
     });
     es.addEventListener('error', () => {
-      if (this.es !== es || this.destroyed) return;
+      if (this.es !== es || this.destroyed || this.authEpoch !== epoch) return;
       this.liveStatus = es.readyState === EventSource.CLOSED ? 'error' : 'reconnecting';
     });
     es.addEventListener('fatal', () => {
-      if (this.es !== es || this.destroyed) return;
+      if (this.es !== es || this.destroyed || this.authEpoch !== epoch) return;
       this.liveStatus = 'error';
       es.close();
       this.es = null;
@@ -1042,6 +1089,7 @@ export class WebmailState {
       this.pendingHeadRefresh = true;
       return;
     }
+    const epoch = this.authEpoch;
     const folder = this.activeFolder;
     const filter = this.filterTab;
     const ver = this.listVersion;
@@ -1062,6 +1110,7 @@ export class WebmailState {
       );
       if (
         this.destroyed ||
+        this.authEpoch !== epoch ||
         ctl.signal.aborted ||
         this.authStatus !== 'authenticated' ||
         this.activeFolder !== folder ||
@@ -1087,7 +1136,7 @@ export class WebmailState {
     } catch {
       // Abaikan gangguan sinkronisasi latar belakang
     } finally {
-      if (this.headCtl === ctl) this.headCtl = null;
+      if (this.authEpoch === epoch && this.headCtl === ctl) this.headCtl = null;
     }
   }
 }
