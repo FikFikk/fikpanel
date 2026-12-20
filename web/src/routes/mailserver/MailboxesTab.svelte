@@ -1020,7 +1020,7 @@
           <span class="spinner" aria-hidden="true"></span>
           <span class="state__desc">Memuat daftar akun email...</span>
         </div>
-      {:else if mailboxes.length === 0}
+      {:else if !listError && mailboxes.length === 0}
         <div class="empty-state">
           <i class="ri-inbox-line" aria-hidden="true"></i>
           <div class="empty-state__title">Belum ada akun email untuk {selectedDomain.domain}</div>
@@ -1028,7 +1028,7 @@
             Gunakan formulir Buat Akun Email di atas untuk menambahkan mailbox pertama.
           </p>
         </div>
-      {:else}
+      {:else if mailboxes.length > 0}
         <div class="table-wrap">
           <table class="table">
             <thead>
@@ -1202,7 +1202,12 @@
         </button>
       </form>
 
-      {#if aliases.length === 0}
+      {#if loadingList && aliases.length === 0}
+        <div class="state state--loading">
+          <span class="spinner" aria-hidden="true"></span>
+          <span class="state__desc">Memuat daftar alias dan forwarder...</span>
+        </div>
+      {:else if !loadingList && !listError && aliases.length === 0}
         <div class="empty-state">
           <i class="ri-share-forward-line" aria-hidden="true"></i>
           <div class="empty-state__title">Belum ada alias atau forwarder aktif</div>
@@ -1210,7 +1215,7 @@
             Tambahkan pemetaan di atas untuk meneruskan email ke alamat internal maupun eksternal.
           </p>
         </div>
-      {:else}
+      {:else if aliases.length > 0}
         <div class="table-wrap">
           <table class="table table--dense">
             <thead>

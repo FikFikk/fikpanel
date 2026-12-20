@@ -257,7 +257,6 @@
     if (!targetDomain || importingMailbox || importingFile) return;
 
     const targetDomainId = targetDomain.id;
-    const currentDays = days;
     importingMailbox = true;
 
     try {
@@ -267,7 +266,8 @@
         `Impor dari mailbox selesai: ${res.imported} laporan baru, ${res.skipped} duplikat dilewati.`
       );
       if (selectedDomainId === targetDomainId) {
-        void fetchReports(targetDomainId, currentDays);
+        // Gunakan nilai days terbaru agar perubahan rentang saat impor berjalan tidak tertimpa
+        void fetchReports(targetDomainId, days);
       }
     } catch (err) {
       if (!destroyed) {
@@ -297,7 +297,6 @@
     }
 
     const targetDomainId = targetDomain.id;
-    const currentDays = days;
     importingFile = true;
 
     try {
@@ -307,7 +306,8 @@
         `Unggahan laporan selesai: ${res.imported} laporan baru, ${res.skipped} duplikat dilewati.`
       );
       if (selectedDomainId === targetDomainId) {
-        void fetchReports(targetDomainId, currentDays);
+        // Gunakan nilai days terbaru agar perubahan rentang saat impor berjalan tidak tertimpa
+        void fetchReports(targetDomainId, days);
       }
     } catch (err) {
       if (!destroyed) {
@@ -505,7 +505,7 @@
           <span class="state__desc">Memuat analitik dan riwayat laporan DMARC...</span>
         </div>
       </section>
-    {:else if (summary?.report_count ?? 0) === 0}
+    {:else if !error && (summary?.report_count ?? 0) === 0}
       <section class="dmarc-card">
         <div class="empty-state">
           <i class="ri-shield-check-line" aria-hidden="true"></i>
@@ -518,7 +518,7 @@
           </p>
         </div>
       </section>
-    {:else}
+    {:else if summary}
       <!-- Grafik Tren Harian Pass vs Fail berbasis CSS murni -->
       <section class="dmarc-card" aria-label="Tren Harian Pass vs Fail">
         <div class="dmarc-card-head">

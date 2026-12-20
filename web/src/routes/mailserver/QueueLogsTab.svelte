@@ -258,8 +258,8 @@
   <section class="q-card" aria-label="Antrean Postfix">
     <div class="q-card-head">
       <h2 class="q-card-title">Antrean Postfix ({queue.length})</h2>
-      <span class="badge {queue.length > 0 ? 'badge--warning' : 'badge--success'}">
-        {queue.length > 0 ? `${queue.length} pesan menunggu` : 'Antrean bersih'}
+      <span class="badge {error ? 'badge--danger' : queue.length > 0 ? 'badge--warning' : 'badge--success'}">
+        {error ? 'Gagal memuat' : queue.length > 0 ? `${queue.length} pesan menunggu` : 'Antrean bersih'}
       </span>
     </div>
 
@@ -268,13 +268,13 @@
         <span class="spinner" aria-hidden="true"></span>
         <span class="state__desc">Membaca antrean Postfix...</span>
       </div>
-    {:else if queue.length === 0}
+    {:else if !error && queue.length === 0}
       <div class="empty-state">
         <i class="ri-checkbox-circle-line" aria-hidden="true"></i>
         <div class="empty-state__title">Tidak ada email tertahan di antrean</div>
         <p class="state__desc">Seluruh pengiriman keluar telah diproses oleh Postfix.</p>
       </div>
-    {:else}
+    {:else if queue.length > 0}
       <div class="table-wrap">
         <table class="table table--dense">
           <thead>
@@ -387,16 +387,18 @@
       </div>
     </div>
 
-    <div class="q-log-viewer" role="region" aria-label="Isi log mail server">
-      {#if filteredLogs.length === 0}
-        <div class="q-log-empty">
-          {logs.length === 0
-            ? 'Belum ada log mail server yang terbaca dari server.'
-            : 'Tidak ada baris log yang cocok dengan kata kunci filter.'}
-        </div>
-      {:else}
-        <pre class="q-log-pre"><code>{#each filteredLogs as line, idx (idx)}<span class="q-log-line {logLineClass(line)}"><span class="q-log-num">{idx + 1}</span><span>{line}</span></span>{/each}</code></pre>
-      {/if}
-    </div>
+    {#if !error || filteredLogs.length > 0}
+      <div class="q-log-viewer" role="region" aria-label="Isi log mail server">
+        {#if !error && filteredLogs.length === 0}
+          <div class="q-log-empty">
+            {logs.length === 0
+              ? 'Belum ada log mail server yang terbaca dari server.'
+              : 'Tidak ada baris log yang cocok dengan kata kunci filter.'}
+          </div>
+        {:else if filteredLogs.length > 0}
+          <pre class="q-log-pre"><code>{#each filteredLogs as line, idx (idx)}<span class="q-log-line {logLineClass(line)}"><span class="q-log-num">{idx + 1}</span><span>{line}</span></span>{/each}</code></pre>
+        {/if}
+      </div>
+    {/if}
   </section>
 </div>
