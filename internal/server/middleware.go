@@ -19,20 +19,30 @@ type contextKey string
 
 const userContextKey contextKey = "auth_user"
 
-// RateLimiter mengontrol frekuensi percobaan login gagal per IP
+// RateLimiter mengontrol frekuensi percobaan login gagal per kunci (IP atau email)
 type RateLimiter struct {
-	mu       sync.Mutex
-	attempts map[string][]time.Time
+	mu          sync.Mutex
+	attempts    map[string][]time.Time
+	maxAttempts int
 }
 
-// NewRateLimiter membuat instance rate limiter in-memory
+// NewRateLimiter membuat instance rate limiter in-memory dengan batas default 5 gagal / 15 menit
 func NewRateLimiter() *RateLimiter {
+	return NewRateLimiterWithLimit(5)
+}
+
+// NewRateLimiterWithLimit membuat instance rate limiter dengan batas percobaan gagal kustom per 15 menit
+func NewRateLimiterWithLimit(maxAttempts int) *RateLimiter {
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
 	return &RateLimiter{
-		attempts: make(map[string][]time.Time),
+		attempts:    make(map[string][]time.Time),
+		maxAttempts: maxAttempts,
 	}
 }
 
-// Allow memeriksa apakah IP masih memiliki kuota percobaan login (maks 5 gagal / 15 menit)
+// Allow memeriksa apakah kunci masih memiliki kuota percobaan login dalam jendela 15 menit terakhir
 func (rl *RateLimiter) Allow(ip string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -48,7 +58,11 @@ func (rl *RateLimiter) Allow(ip string) bool {
 	}
 	rl.attempts[ip] = valid
 
-	return len(valid) < 5
+	limit := rl.maxAttempts
+	if limit <= 0 {
+		limit = 5
+	}
+	return len(valid) < limit
 }
 
 // RecordFailure mencatat percobaan autentikasi yang gagal
@@ -142,7 +156,9 @@ func (s *Server) SecurityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		// Proxy gambar webmail dimuat dari iframe sandbox ber-origin opaque sehingga butuh CORP cross-origin
-		if !strings.HasPrefix(r.URL.Path, "/api/sites/error-pages/preview") && r.URL.Path != "/api/mail/img" {
+		if !strings.HasPrefix(r.URL.Path, "/api/sites/error-pages/preview") &&
+			r.URL.Path != "/api/mail/img" &&
+			r.URL.Path != "/webmail/api/img" {
 			w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		}
 		next.ServeHTTP(w, r)

@@ -85,6 +85,9 @@ func buildCriteria(q ListQuery) *imap.SearchCriteria {
 	if q.UnreadOnly {
 		crit.NotFlag = []imap.Flag{imap.FlagSeen}
 	}
+	if q.StarredOnly {
+		crit.Flag = []imap.Flag{imap.FlagFlagged}
+	}
 	if q.Search != "" {
 		if q.Deep {
 			crit.Text = []string{q.Search}
@@ -111,7 +114,7 @@ func (s *Service) ListMessages(ctx context.Context, a Account, q ListQuery) (*Li
 			return err
 		}
 		page.UIDValidity = sel.UIDValidity
-		key := fmt.Sprintf("%s|%s|%d|%d|%d|%s|%t|%t", a.poolKey(), q.Folder, sel.UIDValidity, sel.UIDNext, sel.NumMessages, q.Search, q.Deep, q.UnreadOnly)
+		key := fmt.Sprintf("%s|%s|%d|%d|%d|%s|%t|%t|%t", a.poolKey(), q.Folder, sel.UIDValidity, sel.UIDNext, sel.NumMessages, q.Search, q.Deep, q.UnreadOnly, q.StarredOnly)
 		uids, ok := s.uids.Get(key)
 		if !ok {
 			data, err := c.UIDSearch(buildCriteria(q), nil).Wait()

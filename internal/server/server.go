@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"fikpanel/internal/discovery"
 	"fikpanel/internal/k8s"
 	"fikpanel/internal/mail"
+	"fikpanel/internal/mailserver"
 	"fikpanel/internal/metrics"
 	"fikpanel/internal/nginx"
 	"fikpanel/internal/node"
@@ -65,12 +67,14 @@ type Server struct {
 	termSecrets      *terminal.SecretBox
 	sshPool          *terminal.SSHPool
 	mail             *mail.Service
+	mailSrv          *mailserver.Manager
 	// Rate limiter per user untuk probe akun dan autoconfig webmail
 	mailLimMu         sync.Mutex
 	mailProbeLim      map[int64]*rate.Limiter
 	mailAutoconfigLim map[int64]*rate.Limiter
 	limiter           *RateLimiter
-	mcpLimiter       *RateLimiter
+	mcpLimiter        *RateLimiter
+	webmailLimiter    *RateLimiter
 	version          string
 
 	// Cache preferensi panel di memori untuk pemeriksaan IP allowlist & durasi sesi cepat
@@ -170,8 +174,9 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 		cloudflare:       cloudflare.NewClient(s),
 		termSecrets:      terminal.NewSecretBox(s),
 		sshPool:          terminal.NewSSHPool(s, 5*time.Minute),
-		limiter:          NewRateLimiter(),
-		mcpLimiter:       NewRateLimiter(),
+		limiter:           NewRateLimiter(),
+		mcpLimiter:        NewRateLimiter(),
+		webmailLimiter:    NewRateLimiterWithLimit(10),
 		mailProbeLim:     make(map[int64]*rate.Limiter),
 		mailAutoconfigLim: make(map[int64]*rate.Limiter),
 	}
@@ -192,6 +197,17 @@ func NewServer(s *store.Store, m *metrics.Hub, svc *services.Manager, port int) 
 		return nil, fmt.Errorf("gagal inisialisasi webmail: %w", err)
 	}
 	srv.mail = mailSvc
+	srv.mailSrv = mailserver.NewManager(mailserver.Config{
+		Store:     s,
+		MailSvc:   srv.mail,
+		PanelPort: port,
+		CFClientFactory: func(_ context.Context) (mailserver.CloudflareDNSClient, error) {
+			if srv.cloudflare == nil {
+				return nil, errors.New("klien Cloudflare belum diinisialisasi")
+			}
+			return srv.cloudflare, nil
+		},
+	})
 	srv.cronMgr.SetFailureCallback(srv.notifyCronFailure)
 	srv.cronMgr.Start(srv.bgCtx)
 	srv.sshPool.StartJanitor(srv.bgCtx)
@@ -794,6 +810,32 @@ func (s *Server) registerRoutes() {
 	localDistFS := os.DirFS(localDistDir)
 
 	distSub, _ := fs.Sub(web.DistFS, "dist")
+
+	// Portal webmail standalone (/webmail/api/* dan aset statis terisolasi di bawah /webmail/)
+	s.registerWebmailRoutes()
+	s.mux.HandleFunc("GET /webmail", func(w http.ResponseWriter, r *http.Request) {
+		target := "/webmail/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+	})
+	s.mux.HandleFunc("GET /webmail/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/webmail/api/") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "endpoint webmail tidak ditemukan"})
+			return
+		}
+		w.Header().Set("Content-Security-Policy", webmailCSP)
+		if stat, err := os.Stat(localDistDir); s.devMode && err == nil && stat.IsDir() {
+			serveStaticWithCompression(w, r, localDistFS)
+			return
+		}
+		if distSub != nil {
+			serveStaticWithCompression(w, r, distSub)
+			return
+		}
+		http.Error(w, "portal webmail belum dibangun", http.StatusNotFound)
+	})
 
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// 1. Mode dev saja: cek apakah Vite Dev Server aktif di port 5173 (HMR otomatis saat file disimpan)

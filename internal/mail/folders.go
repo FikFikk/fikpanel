@@ -142,3 +142,56 @@ func (s *Service) roleFolder(ctx context.Context, a Account, role FolderRole) (s
 	}
 	return "", nil
 }
+
+// CreateFolder membuat folder IMAP baru dan menginvalidasi cache daftar folder akun
+func (s *Service) CreateFolder(ctx context.Context, a Account, name string) (string, error) {
+	if strings.TrimSpace(name) == "" {
+		return "", invalidf("nama folder wajib diisi")
+	}
+	folder, err := NormalizeFolder(name)
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(folder, "INBOX") {
+		return "", invalidf("folder INBOX sudah ada dan tidak dapat dibuat ulang")
+	}
+	err = s.pool.With(ctx, a, func(c *imapclient.Client) error {
+		if err := c.Create(folder, nil).Wait(); err != nil {
+			if isConnBroken(err) {
+				return err
+			}
+			return fmt.Errorf("%w: gagal membuat folder %q: %v", ErrInvalid, folder, err)
+		}
+		s.invalidateFolder(a, folder)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return folder, nil
+}
+
+// DeleteFolder menghapus folder IMAP selain INBOX dan membersihkan cache folder/pesan terkait
+func (s *Service) DeleteFolder(ctx context.Context, a Account, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return invalidf("nama folder wajib diisi")
+	}
+	folder, err := NormalizeFolder(name)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(folder, "INBOX") {
+		return invalidf("folder INBOX tidak dapat dihapus")
+	}
+	return s.pool.With(ctx, a, func(c *imapclient.Client) error {
+		if err := c.Delete(folder).Wait(); err != nil {
+			if isConnBroken(err) {
+				return err
+			}
+			return fmt.Errorf("%w: gagal menghapus folder %q: %v", ErrNotFound, folder, err)
+		}
+		s.invalidateFolder(a, folder)
+		s.msgs.DeletePrefix(a.poolKey() + "|m|" + folder + "|")
+		return nil
+	})
+}

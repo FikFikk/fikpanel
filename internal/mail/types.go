@@ -128,12 +128,13 @@ type Message struct {
 
 // ListQuery adalah parameter daftar pesan berbasis kursor UID
 type ListQuery struct {
-	Folder     string
-	Search     string
-	Deep       bool // true = cari juga di isi pesan (TEXT), lebih lambat
-	UnreadOnly bool
-	Before     uint32 // kursor: ambil UID < Before; 0 = halaman pertama
-	Limit      int
+	Folder      string
+	Search      string
+	Deep        bool // true = cari juga di isi pesan (TEXT), lebih lambat
+	UnreadOnly  bool
+	StarredOnly bool
+	Before      uint32 // kursor: ambil UID < Before; 0 = halaman pertama
+	Limit       int
 }
 
 // ListPage adalah satu halaman hasil daftar pesan beserta metadata paginasi

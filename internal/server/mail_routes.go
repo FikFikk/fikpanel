@@ -416,6 +416,11 @@ func (s *Server) handleMailAttachment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.streamMailAttachment(w, r, toMailAccount(acc))
+}
+
+// streamMailAttachment mengalirkan lampiran email dengan header sandbox aman (dipakai admin & portal webmail)
+func (s *Server) streamMailAttachment(w http.ResponseWriter, r *http.Request, acct mail.Account) {
 	uid, err := parseMailUID(r.PathValue("uid"))
 	if err != nil {
 		writeMailError(w, err)
@@ -425,7 +430,7 @@ func (s *Server) handleMailAttachment(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
 	inline := r.URL.Query().Get("inline") == "1"
 	started := false
-	err = s.mail.StreamAttachment(r.Context(), toMailAccount(acc), r.URL.Query().Get("folder"), uid, r.PathValue("part"),
+	err = s.mail.StreamAttachment(r.Context(), acct, r.URL.Query().Get("folder"), uid, r.PathValue("part"),
 		func(name, ct string, body io.Reader) error {
 			started = true
 			h := w.Header()
@@ -434,7 +439,7 @@ func (s *Server) handleMailAttachment(w http.ResponseWriter, r *http.Request) {
 				h.Set("Content-Type", ct)
 				disposition = "inline"
 			} else {
-				// Jangan pernah render HTML/SVG/PDF dari email di origin panel
+				// Jangan pernah render HTML/SVG/PDF dari email di origin panel/webmail
 				h.Set("Content-Type", "application/octet-stream")
 			}
 			cd := mime.FormatMediaType(disposition, map[string]string{"filename": name})
@@ -668,6 +673,11 @@ func (s *Server) handleMailEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.streamMailEvents(w, r, toMailAccount(acc))
+}
+
+// streamMailEvents mengalirkan event SSE INBOX dengan heartbeat 25 detik dan penghentian saat event fatal
+func (s *Server) streamMailEvents(w http.ResponseWriter, r *http.Request, acct mail.Account) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming SSE tidak didukung"})
@@ -675,7 +685,7 @@ func (s *Server) handleMailEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	// Lepas WriteTimeout global agar stream jangka panjang tidak diputus setelah 180 detik
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-	ch, cancel := s.mail.Watch(toMailAccount(acc))
+	ch, cancel := s.mail.Watch(acct)
 	defer cancel()
 
 	h := w.Header()
@@ -702,6 +712,9 @@ func (s *Server) handleMailEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+			if ev.Type == "fatal" {
+				return
+			}
 		case <-ping.C:
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return

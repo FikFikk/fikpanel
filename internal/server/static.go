@@ -11,10 +11,13 @@ import (
 	"strings"
 )
 
+// webmailCSP menerapkan kebijakan keamanan konten ketat khusus portal webmail standalone
+const webmailCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+
 // isCompressibleExt menentukan apakah ekstensi berkas layak dikompresi Gzip on-the-fly bila klien tidak mendukung Brotli
 func isCompressibleExt(ext string) bool {
 	switch strings.ToLower(ext) {
-	case ".js", ".mjs", ".css", ".html", ".svg", ".json", ".txt", ".xml":
+	case ".js", ".mjs", ".css", ".html", ".svg", ".json", ".txt", ".xml", ".webmanifest":
 		return true
 	default:
 		return false
@@ -36,17 +39,23 @@ func acceptEncoding(r *http.Request, enc string) bool {
 // serveStaticWithCompression menyajikan aset statis dari fs.FS dengan dukungan:
 // 1. Pre-compressed Brotli (.br) zero-CPU bila tersedia dan didukung klien
 // 2. Fallback Gzip on-the-fly untuk berkas teks/JS/CSS
-// 3. Cache-Control immutable 1 tahun untuk berkas hash Vite di bawah /assets/
+// 3. Cache-Control immutable 1 tahun untuk berkas hash Vite di bawah /assets/ atau /webmail/assets/
 // 4. Auto-reload modul ES apabila chunk JS lawas sudah diganti setelah pembaruan biner
+// 5. Fallback SPA terisolasi untuk rute /webmail/ menuju webmail/index.html
 func serveStaticWithCompression(w http.ResponseWriter, r *http.Request, fsys fs.FS) {
 	cleanPath := path.Clean("/" + r.URL.Path)
+	isWebmail := cleanPath == "/webmail" || strings.HasPrefix(cleanPath, "/webmail/")
+	isAssetPath := strings.HasPrefix(cleanPath, "/assets/") || strings.HasPrefix(cleanPath, "/webmail/assets/")
+
 	relPath := strings.TrimPrefix(cleanPath, "/")
 	if relPath == "" {
 		relPath = "index.html"
+	} else if cleanPath == "/webmail" {
+		relPath = "webmail/index.html"
 	}
 
 	// Proteksi chunk JS lawas pasca-update biner agar tab browser langsung memuat ulang bundle terbaru
-	if strings.HasPrefix(cleanPath, "/assets/") && strings.HasSuffix(cleanPath, ".js") {
+	if isAssetPath && strings.HasSuffix(cleanPath, ".js") {
 		if _, err := fs.Stat(fsys, relPath); err != nil {
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
@@ -56,29 +65,40 @@ func serveStaticWithCompression(w http.ResponseWriter, r *http.Request, fsys fs.
 		}
 	}
 
-	// Fallback SPA untuk rute tak ditemukan selain /assets/
+	// Fallback SPA terisolasi untuk /webmail/ atau rute panel utama selain direktori assets
 	stat, err := fs.Stat(fsys, relPath)
 	if err != nil || stat.IsDir() {
-		if strings.HasPrefix(cleanPath, "/assets/") {
+		if isAssetPath {
 			http.NotFound(w, r)
 			return
 		}
-		relPath = "index.html"
-		stat, err = fs.Stat(fsys, relPath)
-		if err != nil {
-			http.NotFound(w, r)
-			return
+		if isWebmail {
+			relPath = "webmail/index.html"
+			stat, err = fs.Stat(fsys, relPath)
+			if err != nil {
+				http.Error(w, "portal webmail belum dibangun", http.StatusNotFound)
+				return
+			}
+		} else {
+			relPath = "index.html"
+			stat, err = fs.Stat(fsys, relPath)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
 		}
 	}
 
 	ext := filepath.Ext(relPath)
-	if ctype := mime.TypeByExtension(ext); ctype != "" {
+	if strings.EqualFold(ext, ".webmanifest") {
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	} else if ctype := mime.TypeByExtension(ext); ctype != "" {
 		w.Header().Set("Content-Type", ctype)
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
 
-	// Aset ber-hash di /assets/ bersifat immutable sehingga aman di-cache panjang di browser
-	if strings.HasPrefix(cleanPath, "/assets/") {
+	// Aset ber-hash di /assets/ dan /webmail/assets/ bersifat immutable sehingga aman di-cache panjang di browser
+	if isAssetPath {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
