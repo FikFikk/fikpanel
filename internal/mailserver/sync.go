@@ -221,6 +221,25 @@ func chmodIfExists(path string, perm os.FileMode) error {
 	return nil
 }
 
+// ensureMailConfigDirTraversable memastikan direktori peta mail beserta induknya (mis. /etc/fikpanel)
+// dapat dilintasi oleh daemon non-root (dovecot, postfix, _rspamd) sambil menjaga izin ketat per berkas rahasia.
+func ensureMailConfigDirTraversable(mailConfigDir string) error {
+	cleanDir := filepath.Clean(mailConfigDir)
+	if err := os.MkdirAll(cleanDir, 0755); err != nil {
+		return fmt.Errorf("gagal membuat direktori konfigurasi mail %s: %w", cleanDir, err)
+	}
+	if err := chmodIfExists(cleanDir, 0755); err != nil {
+		return err
+	}
+	parent := filepath.Dir(cleanDir)
+	if parent != "" && parent != cleanDir && parent != "/" && parent != "/etc" {
+		if fi, err := os.Stat(parent); err == nil && fi.IsDir() && fi.Mode().Perm()&0001 == 0 {
+			_ = os.Chmod(parent, fi.Mode().Perm()|0055)
+		}
+	}
+	return nil
+}
+
 // SyncMailMaps memvalidasi seluruh entitas email, menulis peta Postfix/Dovecot/Rspamd secara atomik, menjalankan postmap, dan me-reload layanan terkait.
 func SyncMailMaps(
 	ctx context.Context,
@@ -437,11 +456,8 @@ func SyncMailMaps(
 		{sniMapsPath, sniBuf.String(), 0640},
 	}
 
-	// Pastikan direktori peta dapat dilintasi daemon non-root (postfix, dovecot, _rspamd) sambil menjaga izin ketat per berkas.
-	if err := os.MkdirAll(paths.MailConfigDir, 0755); err != nil {
-		return fmt.Errorf("gagal membuat direktori konfigurasi mail %s: %w", paths.MailConfigDir, err)
-	}
-	if err := chmodIfExists(paths.MailConfigDir, 0755); err != nil {
+	// Pastikan direktori peta beserta induknya dapat dilintasi daemon non-root (postfix, dovecot, _rspamd) sambil menjaga izin ketat per berkas.
+	if err := ensureMailConfigDirTraversable(paths.MailConfigDir); err != nil {
 		return err
 	}
 

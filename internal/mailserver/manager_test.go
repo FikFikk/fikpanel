@@ -1156,3 +1156,57 @@ func TestDiagnoseLocalIMAPAndDefaultMailTLS(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigureDovecotAppArmorAndParentDirPerms(t *testing.T) {
+	base := t.TempDir()
+	parentDir := filepath.Join(base, "fikpanel")
+	mailDir := filepath.Join(parentDir, "mail")
+	if err := os.MkdirAll(parentDir, 0750); err != nil {
+		t.Fatalf("gagal membuat direktori induk uji: %v", err)
+	}
+	if err := ensureMailConfigDirTraversable(mailDir); err != nil {
+		t.Fatalf("ensureMailConfigDirTraversable gagal: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(parentDir); err != nil || fi.Mode().Perm()&0001 == 0 {
+			t.Fatalf("direktori induk /etc/fikpanel wajib dapat dilintasi (world +x), didapat: %04o err=%v", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Stat(mailDir); err != nil || fi.Mode().Perm() != 0755 {
+			t.Fatalf("direktori mail wajib 0755, didapat: %04o err=%v", fi.Mode().Perm(), err)
+		}
+	}
+
+	apparmorDir := filepath.Join(base, "apparmor.d")
+	localDir := filepath.Join(apparmorDir, "local")
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		t.Fatalf("gagal membuat direktori apparmor.d uji: %v", err)
+	}
+	for _, prof := range []string{"usr.lib.dovecot.auth", "usr.sbin.dovecot", "usr.lib.dovecot.imap", "usr.lib.dovecot.lmtp"} {
+		if err := os.WriteFile(filepath.Join(apparmorDir, prof), []byte("# profile\n"), 0644); err != nil {
+			t.Fatalf("gagal menulis profil apparmor uji %s: %v", prof, err)
+		}
+	}
+
+	runner := &threadSafeMockRunner{}
+	paths := OSPaths{
+		MailConfigDir: mailDir,
+		VmailRoot:     filepath.Join(base, "vmail"),
+	}
+	configureDovecotAppArmor(context.Background(), apparmorDir, paths, runner, nil)
+
+	authLocal := mustReadString(t, filepath.Join(localDir, "usr.lib.dovecot.auth"))
+	wantMailRule := filepath.ToSlash(mailDir) + "/** r,"
+	if !strings.Contains(authLocal, wantMailRule) {
+		t.Fatalf("override AppArmor auth kehilangan aturan %q:\n%s", wantMailRule, authLocal)
+	}
+
+	imapLocal := mustReadString(t, filepath.Join(localDir, "usr.lib.dovecot.imap"))
+	wantVmailRule := filepath.ToSlash(paths.VmailRoot) + "/** rwk,"
+	if !strings.Contains(imapLocal, wantVmailRule) {
+		t.Fatalf("override AppArmor imap kehilangan aturan %q:\n%s", wantVmailRule, imapLocal)
+	}
+
+	if len(runner.getCalls()) != 4 {
+		t.Fatalf("apparmor_parser -r seharusnya dipanggil untuk 4 profil Dovecot, didapat: %+v", runner.getCalls())
+	}
+}

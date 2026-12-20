@@ -585,6 +585,7 @@ func TestConfigGenerators(t *testing.T) {
 	})
 	for _, want := range []string{
 		"protocols = imap lmtp",
+		"auth_username_format = %Lu",
 		"mail_location = maildir:/var/vmail/%d/%n:LAYOUT=fs",
 		"mail_uid = 5000",
 		"mail_gid = 5000",

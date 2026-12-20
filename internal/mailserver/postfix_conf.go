@@ -160,6 +160,7 @@ func RenderDovecotConfig(paths OSPaths, sniDomains []SNICertPair) string {
 	b.WriteString("protocols = imap lmtp\n")
 	b.WriteString("disable_plaintext_auth = yes\n")
 	b.WriteString("auth_mechanisms = plain login\n")
+	b.WriteString("auth_username_format = %Lu\n")
 	fmt.Fprintf(&b, "mail_location = maildir:%s/%%d/%%n:LAYOUT=fs\n", vmailRoot)
 	b.WriteString("mail_uid = 5000\n")
 	b.WriteString("mail_gid = 5000\n")

@@ -546,11 +546,14 @@ func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 		return
 	}
 
-	// 4. Tulis konfigurasi Postfix, submission 465/587, Dovecot, Rspamd, dan Fail2ban.
+	// 4. Tulis konfigurasi Postfix, submission 465/587, Dovecot, Rspamd, AppArmor, dan Fail2ban.
 	logLine("[4/7] Menulis konfigurasi Postfix, Dovecot, Rspamd, dan Fail2ban...")
 	if err := m.writeStackConfigs(ctx); err != nil {
 		m.installer.finish(taskID, "failed", err.Error())
 		return
+	}
+	if runtime.GOOS == "linux" && !m.hasCustomRunner {
+		configureDovecotAppArmor(ctx, "/etc/apparmor.d", m.cfg.Paths, runner, logLine)
 	}
 
 	// 5. Bangun peta virtual domain, mailbox, alias, DKIM, dan SNI lalu jalankan postmap.
@@ -591,6 +594,18 @@ func (m *Manager) executeInstall(ctx context.Context, taskID string) {
 		return
 	}
 
+	// Uji cepat pembacaan userdb Dovecot bila sudah ada mailbox terdaftar agar masalah izin/AppArmor langsung terdeteksi.
+	if mbs, merr := m.cfg.Store.ListMailMailboxes(ctx, 0); merr == nil {
+		for _, mb := range mbs {
+			if mb.Active {
+				if err := runInstallCmd(ctx, runner, nil, logLine, "doveadm", "user", mb.Email); err != nil {
+					logLine(fmt.Sprintf("Peringatan: uji lookup Dovecot untuk %s gagal (%v)", mb.Email, err))
+				}
+				break
+			}
+		}
+	}
+
 	logLine("Instalasi dan konfigurasi stack mail server selesai dengan sukses.")
 	m.installer.finish(taskID, "success", "")
 }
@@ -618,15 +633,70 @@ func (m *Manager) resolveMailHostname(ctx context.Context) string {
 	return "mail.localdomain.local"
 }
 
+// configureDovecotAppArmor menambahkan aturan lokal AppArmor untuk profil Dovecot pada Ubuntu/Debian agar
+// proses auth, imap, dan lmtp diizinkan membaca /etc/fikpanel/mail/** serta mengelola Maildir di /var/vmail/**.
+func configureDovecotAppArmor(ctx context.Context, apparmorDir string, paths OSPaths, runner CommandRunner, logLine func(string)) {
+	localDir := filepath.Join(apparmorDir, "local")
+	if fi, err := os.Stat(localDir); err != nil || !fi.IsDir() {
+		return
+	}
+
+	mailCfg := strings.TrimRight(filepath.ToSlash(sanitizeConfigPathForTemplate(paths.MailConfigDir)), "/")
+	vmailRoot := strings.TrimRight(filepath.ToSlash(sanitizeConfigPathForTemplate(paths.VmailRoot)), "/")
+	if mailCfg == "" || vmailRoot == "" {
+		return
+	}
+
+	authRules := fmt.Sprintf("%s/ r,\n%s/** r,", mailCfg, mailCfg)
+	maildirRules := fmt.Sprintf("%s/ r,\n%s/** rwk,", vmailRoot, vmailRoot)
+	masterRules := authRules + "\n" + maildirRules
+
+	profiles := []struct {
+		name  string
+		rules string
+	}{
+		{name: "usr.lib.dovecot.auth", rules: authRules},
+		{name: "usr.sbin.dovecot", rules: masterRules},
+		{name: "usr.lib.dovecot.imap", rules: maildirRules},
+		{name: "usr.lib.dovecot.lmtp", rules: maildirRules},
+	}
+
+	reloaded := false
+	for _, prof := range profiles {
+		profilePath := filepath.Join(apparmorDir, prof.name)
+		if !isReadableFile(profilePath) {
+			continue
+		}
+		localPath := filepath.Join(localDir, prof.name)
+		if err := upsertManagedBlock(localPath, postfixMainBeginMarker, postfixMainEndMarker, prof.rules); err != nil {
+			if logLine != nil {
+				logLine(fmt.Sprintf("Peringatan: gagal menulis override AppArmor %s: %v", prof.name, err))
+			}
+			continue
+		}
+		if runner != nil {
+			if err := runInstallCmd(ctx, runner, nil, logLine, "apparmor_parser", "-r", profilePath); err != nil {
+				if logLine != nil {
+					logLine(fmt.Sprintf("Peringatan: reload profil AppArmor %s dilewati (%v)", prof.name, err))
+				}
+			} else {
+				reloaded = true
+			}
+		}
+	}
+	if reloaded && logLine != nil {
+		logLine("Profil AppArmor Dovecot diperbarui untuk mengizinkan akses peta mail dan Maildir.")
+	}
+}
+
 // EnsureDefaultMailTLS membangkitkan sertifikat self-signed fallback (ECDSA P-256, 10 tahun) bila belum tersedia
 // agar Dovecot (993) dan Postfix submission (587) selalu dapat memulai TLS meski Let's Encrypt atau ssl-cert belum ada.
 func EnsureDefaultMailTLS(paths OSPaths) error {
 	certPath := filepath.Join(paths.MailConfigDir, "mail-default.pem")
 	keyPath := filepath.Join(paths.MailConfigDir, "mail-default.key")
-	if err := os.MkdirAll(paths.MailConfigDir, 0755); err != nil {
-		return fmt.Errorf("gagal membuat direktori konfigurasi mail: %w", err)
+	if err := ensureMailConfigDirTraversable(paths.MailConfigDir); err != nil {
+		return err
 	}
-	_ = chmodIfExists(paths.MailConfigDir, 0755)
 
 	if isReadableFile(certPath) && isReadableFile(keyPath) {
 		chownToAnyGroup(keyPath, "dovecot")

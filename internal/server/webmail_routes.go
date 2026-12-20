@@ -502,9 +502,13 @@ func (s *Server) writeWebmailError(w http.ResponseWriter, r *http.Request, err e
 			"code":  code,
 		})
 	case errors.Is(err, mail.ErrAuthFailed):
-		log.Printf("webmail portal [%s %s]: autentikasi IMAP ditolak: %v", r.Method, r.URL.Path, err)
+		if p := getWebmailPrincipal(r.Context()); p != nil {
+			log.Printf("webmail portal [%s %s]: autentikasi IMAP ditolak (email=%s sso=%t): %v", r.Method, r.URL.Path, p.Mailbox.Email, p.Session.IsSSO, err)
+		} else {
+			log.Printf("webmail portal [%s %s]: autentikasi IMAP ditolak: %v", r.Method, r.URL.Path, err)
+		}
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-			"error": "Autentikasi IMAP ditolak oleh Dovecot — sinkronkan ulang akun atau periksa izin /etc/fikpanel/mail di FikPanel.",
+			"error": "Autentikasi IMAP ditolak oleh Dovecot — jalankan Install Ulang Stack di FikPanel -> Mail Server atau periksa izin /etc/fikpanel & AppArmor.",
 			"code":  "imap_auth_failed",
 		})
 	default:
