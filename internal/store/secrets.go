@@ -29,7 +29,9 @@ func isSensitiveSettingKey(key string) bool {
 		"smtp_password",
 		"cloudflare_api_token",
 		"cloudflare_api_key",
-		"backup_s3_secret_key":
+		"backup_s3_secret_key",
+		"mailserver_relay_password",
+		"mailserver_master_secret":
 		return true
 	default:
 		return false
